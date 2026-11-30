@@ -8,7 +8,7 @@
 // manifest had, so a new field shows up here.
 // prettier-ignore
 export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
-  "orthanc_version": "0.7.14",
+  "orthanc_version": "0.7.15",
   "schema_version": "foundry-agent-v1",
   "entry_keys": ["args","auth","credential_store","description","effect","example","failure_state","help","hidden","input","kind","local_effect","mutation_risk","operator_approval","operator_approval_scope","path","requires"],
   "arg_keys": ["default","flag","help","hidden","kind","name","repeatable","required","short","takes_value","values"],
@@ -262,7 +262,7 @@ export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
     {"auth":"bearer-token","kind":"mutation","path":"global-branch close"},
     {"auth":"bearer-token","kind":"mutation","path":"global-branch create"},
     {"auth":"bearer-token","kind":"read-only","path":"global-branch dependency-graph"},
-    {"args":[{"flag":"--ontology","takes_value":true},{"flag":"--object-type","takes_value":true},{"flag":"--update-object-type","takes_value":true},{"flag":"--link-type","takes_value":true},{"flag":"--action-type","takes_value":true},{"flag":"--shared-property","takes_value":true},{"flag":"--interface","takes_value":true},{"flag":"--allow-property-removal","takes_value":true},{"flag":"--delete-object-type","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--apply","takes_value":false},{"flag":"--yes","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply","--yes"]},"operator_approval_scope":"always","path":"global-branch deploy"},
+    {"args":[{"flag":"--ontology","takes_value":true},{"flag":"--object-type","takes_value":true},{"flag":"--update-object-type","takes_value":true},{"flag":"--link-type","takes_value":true},{"flag":"--action-type","takes_value":true},{"flag":"--shared-property","takes_value":true},{"flag":"--interface","takes_value":true},{"flag":"--type-group","takes_value":true},{"flag":"--allow-property-removal","takes_value":true},{"flag":"--delete-object-type","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--apply","takes_value":false},{"flag":"--yes","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply","--yes"]},"operator_approval_scope":"always","path":"global-branch deploy"},
     {"auth":"bearer-token","kind":"read-only","path":"global-branch deployment-history"},
     {"auth":"bearer-token","kind":"read-only","path":"global-branch diff"},
     {"auth":"bearer-token","kind":"read-only","path":"global-branch get"},
@@ -449,7 +449,7 @@ export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
     {"auth":"bearer-token","kind":"mutation","path":"proposal create"},
     {"auth":"bearer-token","kind":"read-only","path":"proposal get"},
     {"auth":"bearer-token","kind":"read-only","path":"proposal list"},
-    {"args":[{"flag":"--parent-rid","takes_value":true},{"flag":"--branch","takes_value":true},{"flag":"--ontology","takes_value":true},{"flag":"--object-type","takes_value":true},{"flag":"--delete-object-type","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--no-approval-request","takes_value":true},{"flag":"--yes","takes_value":false},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply","--yes"]},"operator_approval_scope":"always","path":"proposal merge"},
+    {"args":[{"flag":"--parent-rid","takes_value":true},{"flag":"--branch","takes_value":true},{"flag":"--ontology","takes_value":true},{"flag":"--object-type","takes_value":true},{"flag":"--update-object-type","takes_value":true},{"flag":"--link-type","takes_value":true},{"flag":"--action-type","takes_value":true},{"flag":"--shared-property","takes_value":true},{"flag":"--interface","takes_value":true},{"flag":"--type-group","takes_value":true},{"flag":"--allow-property-removal","takes_value":true},{"flag":"--delete-object-type","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--no-approval-request","takes_value":true},{"flag":"--yes","takes_value":false},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply","--yes"]},"operator_approval_scope":"always","path":"proposal merge"},
     {"args":[{"flag":"--parent-rid","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--message","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"work-branch","path":"proposal request-changes"},
     {"args":[{"flag":"--parent-rid","takes_value":true},{"flag":"--add","takes_value":true},{"flag":"--remove","takes_value":true},{"flag":"--resource","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"work-branch","path":"proposal request-review"},
     {"auth":"bearer-token","kind":"mutation","path":"repository branch create"},
