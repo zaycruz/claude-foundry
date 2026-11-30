@@ -3109,7 +3109,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.15",
-  "orthanc_tag": "v0.7.15",
+  "min_orthanc": "0.7.16",
+  "orthanc_tag": "v0.7.16",
   "snapshot_version": 1
 }
