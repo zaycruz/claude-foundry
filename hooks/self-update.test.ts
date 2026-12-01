@@ -305,11 +305,11 @@ for (const mode of MODES) {
 // The 11 local commands that only read, as orthanc's own help describes them
 // (`version`/`hello`/`agent-manifest`/`capabilities` print, `completion show`
 // prints, `configure list`/`alias list|show|resolve|export` read stored
-// configuration, `smoke schedule` reports a job's state). The other 18 local
-// commands write: alias add/clear/edit/import/remove, auth store/auth delete,
-// completion install, configure configure/delete/use/set-default/profile
+// configuration, `smoke schedule` reports a job's state). The other 19 local
+// commands write: alias add/clear/edit/import/remove, auth mint/auth store/auth
+// delete, completion install, configure configure/delete/use/set-default/profile
 // create/profile set, shell/shell start/shell interactive, and onboarding.
-// (`update` is not one of the 29: the manifest marks it a `mutation`.)
+// (`update` is not one of the 30: the manifest marks it a `mutation`.)
 const LOCAL_READ_OF_THE_PIN = [
   'agent-manifest', 'alias export', 'alias list', 'alias resolve', 'alias show', 'capabilities',
   'completion show', 'configure list', 'hello', 'smoke schedule', 'version',

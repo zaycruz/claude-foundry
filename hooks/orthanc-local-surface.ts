@@ -5,13 +5,9 @@
 // that JSON: a hooks module imports only its own files and "claude-code". So the
 // pin's local surface is read out of it once, into this file, and the guard's
 // read list is checked against what the plugin actually pins rather than against
-// a list typed beside the test. Regenerate after an orthanc tie lands:
-//
-//   python3 -c "import json;d=json.load(open('hooks/orthanc-snapshot.json'));\
-//     print('\n'.join(\"  '%s',\" % c['path'] for c in sorted(d['commands'],key=lambda c:c['path']) if c.get('kind')=='local'))"
-//
-// Pull request #18 adds hooks/orthanc-manifest.snapshot.ts — the whole surface of
-// the checked orthanc, with `check` watching it — and replaces this file.
+// a list typed beside the test. `node scripts/orthanc-tie.mjs refresh`
+// regenerates this file after an orthanc tie lands, and `check` fails while it
+// disagrees with the snapshot (T11).
 
 /** Every `kind: local` command of 0.7.17: 30 of them. */
 export const LOCAL_COMMANDS: readonly string[] = [
