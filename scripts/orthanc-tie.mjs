@@ -196,6 +196,7 @@ export function check() {
       for (const path of expected) if (!surfaceList.includes(path)) problems.push(`'${path}': local in ${FILES.snapshot}, missing from ${FILES.localSurface}`)
       for (const path of surfaceList) if (!expected.includes(path)) problems.push(`'${path}': in ${FILES.localSurface}, not local in ${FILES.snapshot}`)
       if (JSON.stringify(surfaceList) !== JSON.stringify([...surfaceList].sort())) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS is not sorted`)
+      if (new Set(surfaceList).size !== surfaceList.length) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS has duplicate entries`)
     }
   }
   return problems

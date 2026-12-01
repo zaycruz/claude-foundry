@@ -1,13 +1,14 @@
 // The `kind: local` commands of the orthanc this plugin is tied to, as a module.
 //
-// Generated from hooks/orthanc-snapshot.json — the plugin's pinned record of
+// Generated from the checked orthanc's agent manifest by
+// `node scripts/orthanc-tie.mjs refresh` — the plugin's pinned record of
 // 0.7.17 (554 commands, 30 of them `local`). A test cannot open
 // that JSON: a hooks module imports only its own files and "claude-code". So the
 // pin's local surface is read out of it once, into this file, and the guard's
 // read list is checked against what the plugin actually pins rather than against
-// a list typed beside the test. `node scripts/orthanc-tie.mjs refresh`
-// regenerates this file after an orthanc tie lands, and `check` fails while it
-// disagrees with the snapshot (T11).
+// a list typed beside the test. `refresh` regenerates this file after an
+// orthanc tie lands, and `check` fails while it disagrees with
+// hooks/orthanc-manifest.snapshot.ts (T11).
 
 /** Every `kind: local` command of 0.7.17: 30 of them. */
 export const LOCAL_COMMANDS: readonly string[] = [

@@ -77,8 +77,9 @@
 //     reads is refused as a write, or one it writes is read.
 //
 // What this file cannot pin, and what pins it instead: the surface below is
-// every `kind: local` entry of the released 0.7.11, captured from the binary and
-// checked line by line against hooks/orthanc-snapshot.json (the plugin's pin),
+// every `kind: local` entry of the released 0.7.11, captured from the binary,
+// since regenerated for each tie by `node scripts/orthanc-tie.mjs refresh`
+// (T11) and checked line by line against hooks/orthanc-snapshot.json (the plugin's pin),
 // which is where `update` is `kind: mutation`. A test cannot open that file —
 // the kit refuses any import but the module under test and "claude-code" — so
 // the capture, not the JSON, is what these assertions read, and a future
