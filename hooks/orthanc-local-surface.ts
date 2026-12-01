@@ -2,7 +2,7 @@
 //
 // Generated from the checked orthanc's agent manifest by
 // `node scripts/orthanc-tie.mjs refresh` — the plugin's pinned record of
-// 0.7.17 (554 commands, 30 of them `local`). A test cannot open
+// 0.7.18 (561 commands, 30 of them `local`). A test cannot open
 // that JSON: a hooks module imports only its own files and "claude-code". So the
 // pin's local surface is read out of it once, into this file, and the guard's
 // read list is checked against what the plugin actually pins rather than against
@@ -10,7 +10,7 @@
 // orthanc tie lands, and `check` fails while it disagrees with
 // hooks/orthanc-manifest.snapshot.ts (T11).
 
-/** Every `kind: local` command of 0.7.17: 30 of them. */
+/** Every `kind: local` command of 0.7.18: 30 of them. */
 export const LOCAL_COMMANDS: readonly string[] = [
   'agent-manifest',
   'alias add',

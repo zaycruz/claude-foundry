@@ -8,7 +8,7 @@
 // manifest had, so a new field shows up here.
 // prettier-ignore
 export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
-  "orthanc_version": "0.7.17",
+  "orthanc_version": "0.7.18",
   "schema_version": "foundry-agent-v1",
   "entry_keys": ["args","auth","credential_store","description","effect","example","failure_state","help","hidden","input","kind","local_effect","mutation_risk","operator_approval","operator_approval_scope","path","requires"],
   "arg_keys": ["default","flag","help","hidden","kind","name","repeatable","required","short","takes_value","values"],
@@ -208,7 +208,13 @@ export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
     {"auth":"bearer-token","kind":"mutation","path":"dev-console mcp disable"},
     {"auth":"bearer-token","kind":"mutation","path":"dev-console mcp enable"},
     {"auth":"bearer-token","kind":"read-only","path":"dev-console mcp get"},
+    {"auth":"bearer-token","kind":"mutation","path":"dev-console operations add"},
+    {"auth":"bearer-token","kind":"read-only","path":"dev-console operations get"},
+    {"auth":"bearer-token","kind":"mutation","path":"dev-console operations remove"},
     {"auth":"bearer-token","kind":"read-only","path":"dev-console osdk definition"},
+    {"auth":"bearer-token","kind":"mutation","path":"dev-console projects add"},
+    {"auth":"bearer-token","kind":"read-only","path":"dev-console projects get"},
+    {"auth":"bearer-token","kind":"mutation","path":"dev-console projects remove"},
     {"auth":"bearer-token","kind":"mutation","path":"dev-console scope add"},
     {"auth":"bearer-token","kind":"read-only","path":"dev-console scope get"},
     {"auth":"bearer-token","kind":"mutation","path":"dev-console scope remove"},
@@ -290,6 +296,7 @@ export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
     {"auth":"bearer-token","kind":"mutation","path":"global-proposal create"},
     {"auth":"bearer-token","kind":"read-only","path":"global-proposal get"},
     {"kind":"local","path":"hello"},
+    {"auth":"bearer-token","kind":"read-only","path":"language-models config"},
     {"args":[{"flag":"--output","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"language-models enroll"},
     {"auth":"bearer-token","kind":"read-only","path":"language-models list"},
     {"auth":"bearer-token","kind":"read-only","path":"language-models status"},

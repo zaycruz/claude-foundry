@@ -1088,8 +1088,38 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console operations get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations remove"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "read-only",
       "path": "dev-console osdk definition"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console projects get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects remove"
     },
     {
       "auth": "bearer-token",
@@ -1527,6 +1557,11 @@
     {
       "kind": "local",
       "path": "hello"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "language-models config"
     },
     {
       "auth": "bearer-token",
@@ -3144,7 +3179,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.17",
-  "orthanc_tag": "v0.7.17",
+  "min_orthanc": "0.7.18",
+  "orthanc_tag": "v0.7.18",
   "snapshot_version": 1
 }
