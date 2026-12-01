@@ -31,7 +31,7 @@
 // yolo's "nothing on the branch asks" carve-out was never about it. Bash already
 // refused it (the manifest marks it a mutation): the leak was orthanc_cli, where
 // allow-edits ran it and yolo ran it with no question. The plugin pins
-// min_orthanc (hooks/orthanc-snapshot.json: 0.7.11) and nothing stopped an agent
+// min_orthanc (hooks/orthanc-snapshot.json; 0.7.11 when this was written) and nothing stopped an agent
 // from walking the installed binary under that floor — orthanc 0.7.7 ships 482
 // commands against 0.7.11's 541, and 0 of its 482 entries carry the
 // `operator_approval_scope` the yolo rule reads (0.7.11 has 56).
@@ -82,13 +82,14 @@
 // (T11) and checked line by line against hooks/orthanc-snapshot.json (the plugin's pin),
 // which is where `update` is `kind: mutation`. A test cannot open that file —
 // the kit refuses any import but the module under test and "claude-code" — so
-// the capture, not the JSON, is what these assertions read, and a future
-// orthanc moves it by hand. hooks/orthanc-tie.ts in pull request #18 is the
-// durable form of the same pin.
+// the capture, not the JSON, is what these assertions read. A future orthanc
+// moves the pin by `node scripts/orthanc-tie.mjs refresh`, and `check` fails
+// while the module disagrees with hooks/orthanc-manifest.snapshot.ts (T11).
 //
 // Synthetic stack only.
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
+import { SNAPSHOT } from './orthanc-manifest.snapshot'
 import { LOCAL_COMMANDS, UPDATE_ENTRY, UPDATE_MUTATION_RISK } from './orthanc-local-surface'
 import { classifyOrthancCommand, LOCAL_READS, type ManifestCommand, requiresBranch, resolveOrthancCommand } from './policy'
 import { failure, manifestFrom, notRunFailure, renderCommand, renderListing } from './orthanc'
@@ -107,6 +108,15 @@ const envelope = (data: unknown) =>
 // makes the drift cases below bite: a tie that moves without this list moving,
 // or a read name the shipped orthanc no longer has, fails here.
 const LOCAL_SURFACE: ManifestCommand[] = LOCAL_COMMANDS.map(path => ({ path, kind: 'local' }))
+
+test('T11: the local-surface pin says exactly what the checked snapshot says', async () => {
+  // Same invariant `node scripts/orthanc-tie.mjs check` enforces, in the suite:
+  // a tie that regenerates one artifact and not the other fails here, not only
+  // in the release gate.
+  const pinned = SNAPSHOT.commands.filter(command => command.kind === 'local').map(command => command.path).sort()
+  expect([...LOCAL_COMMANDS].sort()).toEqual(pinned)
+  expect(new Set(LOCAL_COMMANDS).size).toBe(LOCAL_COMMANDS.length)
+})
 
 // The rest of the surface these tests touch, as 0.7.11 and the pin write them,
 // plus one binary-replacing command under a name the guard has never seen.

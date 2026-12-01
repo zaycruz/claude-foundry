@@ -25,7 +25,7 @@ export const ORTHANC_CHECKED = '0.7.17'
 /** Every key of a manifest command entry this guard was checked against. A new
  * key (a new approval field, say) fails the snapshot test and
  * `scripts/orthanc-tie.mjs check` until someone reads it and adds it here. */
-export const KNOWN_ENTRY_KEYS = ['args', 'auth', 'credential_store', 'description', 'effect', 'example', 'failure_state', 'help', 'hidden', 'input', 'kind', 'local_effect', 'mutation_risk', 'operator_approval', 'operator_approval_scope', 'path', 'requires', 'status']
+export const KNOWN_ENTRY_KEYS = ['args', 'auth', 'credential_store', 'description', 'effect', 'example', 'failure_state', 'help', 'hidden', 'input', 'kind', 'local_effect', 'mutation_risk', 'operator_approval', 'operator_approval_scope', 'path', 'requires']
 /** Every key of an entry's `args` items, as above. */
 export const KNOWN_ARG_KEYS = ['default', 'flag', 'help', 'hidden', 'kind', 'name', 'repeatable', 'required', 'short', 'takes_value', 'values']
 /** Every command `kind`, as above. The guard reads only `read-only` (and a few `local` commands) as reads; anything else is a write. */

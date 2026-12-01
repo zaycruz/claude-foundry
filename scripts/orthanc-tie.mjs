@@ -197,6 +197,7 @@ export function check() {
       for (const path of surfaceList) if (!expected.includes(path)) problems.push(`'${path}': in ${FILES.localSurface}, not local in ${FILES.snapshot}`)
       if (JSON.stringify(surfaceList) !== JSON.stringify([...surfaceList].sort())) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS is not sorted`)
       if (new Set(surfaceList).size !== surfaceList.length) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS has duplicate entries`)
+      if (new Set(expected).size !== expected.length) problems.push(`${FILES.snapshot}: duplicate local command entries`)
     }
   }
   return problems
@@ -325,12 +326,17 @@ function refresh(options) {
   // Everything is computed before the first write (T5).
   const snapshotText = render(fresh)
   const localCommands = fresh.commands.filter(entry => entry.kind === 'local').map(entry => entry.path).sort()
+  const odd = localCommands.filter(path => /['",\\]/.test(path))
+  if (odd.length) throw new Error(`${FILES.localSurface}: local command paths with quotes, commas or backslashes cannot be written as a flat list: ${odd.join(', ')}`)
   let surface = read(FILES.localSurface)
   const arrayPattern = /export const LOCAL_COMMANDS: readonly string\[\] = \[[^\]]*\]/
   if (!arrayPattern.test(surface)) throw new Error(`${FILES.localSurface}: LOCAL_COMMANDS not found`)
-  surface = surface.replace(arrayPattern, `export const LOCAL_COMMANDS: readonly string[] = [\n${localCommands.map(path => `  '${path.replace(/'/g, "\\'")}',`).join('\n')}\n]`)
-  surface = surface.replace(/\d+\.\d+\.\d+ \(\d+ commands, \d+ of them/g, `${version} (${fresh.commands.length} commands, ${localCommands.length} of them`)
-  surface = surface.replace(/command of \d+\.\d+\.\d+: \d+ of them/g, `command of ${version}: ${localCommands.length} of them`)
+  surface = surface.replace(arrayPattern, `export const LOCAL_COMMANDS: readonly string[] = [\n${localCommands.map(path => `  '${path}',`).join('\n')}\n]`)
+  const narrated = [[/\d+\.\d+\.\d+ \(\d+ commands, \d+ of them/g, `${version} (${fresh.commands.length} commands, ${localCommands.length} of them`], [/command of \d+\.\d+\.\d+: \d+ of them/g, `command of ${version}: ${localCommands.length} of them`]]
+  for (const [pattern, replacement] of narrated) {
+    if (!pattern.test(surface)) throw new Error(`${FILES.localSurface}: count narrative not found for /${pattern.source}/ — reword it in the file and in this script together`)
+    surface = surface.replace(pattern, replacement)
+  }
   // Text edits, so the files keep their layout and a bump PR is a few lines.
   const setKey = (text, key, value, after) => {
     const present = new RegExp(`("${key}"\\s*:\\s*)"[^"]*"`)
