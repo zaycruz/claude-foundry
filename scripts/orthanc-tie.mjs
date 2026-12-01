@@ -53,6 +53,7 @@ const FILES = {
   marketplace: '.claude-plugin/marketplace.json',
   tie: 'hooks/orthanc-tie.ts',
   snapshot: 'hooks/orthanc-manifest.snapshot.ts',
+  localSurface: 'hooks/orthanc-local-surface.ts',
   releaseJob: 'hooks/orthanc-snapshot.json',
 }
 const read = file => readFileSync(join(ROOT, file), 'utf8')
@@ -184,6 +185,19 @@ export function check() {
     for (const [path, shape] of jobMarkers) if (ours.get(path) !== shape) problems.push(`'${path}': ${FILES.releaseJob} has ${shape}, ${FILES.snapshot} has ${ours.get(path) ?? 'no marker'}`)
     for (const path of ours.keys()) if (!jobMarkers.has(path)) problems.push(`'${path}': marked in ${FILES.snapshot}, not in ${FILES.releaseJob}`)
   }
+  // T11: the local surface module (what self-update tests pin as `kind: local`)
+  // must say exactly what the checked snapshot says, so a tie cannot land half
+  // regenerated and let the drift be silent.
+  if (snap) {
+    const surfaceList = localSurfaceList(read(FILES.localSurface))
+    const expected = snap.commands.filter(entry => entry.kind === 'local').map(entry => entry.path).sort()
+    if (!surfaceList) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS not found`)
+    else {
+      for (const path of expected) if (!surfaceList.includes(path)) problems.push(`'${path}': local in ${FILES.snapshot}, missing from ${FILES.localSurface}`)
+      for (const path of surfaceList) if (!expected.includes(path)) problems.push(`'${path}': in ${FILES.localSurface}, not local in ${FILES.snapshot}`)
+      if (JSON.stringify(surfaceList) !== JSON.stringify([...surfaceList].sort())) problems.push(`${FILES.localSurface}: LOCAL_COMMANDS is not sorted`)
+    }
+  }
   return problems
 }
 
@@ -271,6 +285,13 @@ export function jobSnapshotText(envelope, orthancVersion) {
 
 const markers = snap => new Map((snap?.commands ?? []).filter(entry => 'operator_approval' in entry || 'operator_approval_scope' in entry).map(entry => [entry.path, JSON.stringify([entry.operator_approval, entry.operator_approval_scope])]))
 
+/** The LOCAL_COMMANDS export of hooks/orthanc-local-surface.ts, in file order. */
+const localSurfaceList = text => {
+  const match = /export const LOCAL_COMMANDS: readonly string\[\] = \[([^\]]*)\]/.exec(text)
+  if (!match) return null
+  return match[1].split(',').map(part => part.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
+}
+
 function refresh(options) {
   const version = options['orthanc-version']
   if (!options.manifest || !version) throw new Error('refresh needs --manifest <file> and --orthanc-version <x.y.z>')
@@ -302,6 +323,13 @@ function refresh(options) {
   const min = options['min-orthanc'] ?? plugin.min_orthanc
   // Everything is computed before the first write (T5).
   const snapshotText = render(fresh)
+  const localCommands = fresh.commands.filter(entry => entry.kind === 'local').map(entry => entry.path).sort()
+  let surface = read(FILES.localSurface)
+  const arrayPattern = /export const LOCAL_COMMANDS: readonly string\[\] = \[[^\]]*\]/
+  if (!arrayPattern.test(surface)) throw new Error(`${FILES.localSurface}: LOCAL_COMMANDS not found`)
+  surface = surface.replace(arrayPattern, `export const LOCAL_COMMANDS: readonly string[] = [\n${localCommands.map(path => `  '${path.replace(/'/g, "\\'")}',`).join('\n')}\n]`)
+  surface = surface.replace(/\d+\.\d+\.\d+ \(\d+ commands, \d+ of them/g, `${version} (${fresh.commands.length} commands, ${localCommands.length} of them`)
+  surface = surface.replace(/command of \d+\.\d+\.\d+: \d+ of them/g, `command of ${version}: ${localCommands.length} of them`)
   // Text edits, so the files keep their layout and a bump PR is a few lines.
   const setKey = (text, key, value, after) => {
     const present = new RegExp(`("${key}"\\s*:\\s*)"[^"]*"`)
@@ -326,6 +354,7 @@ function refresh(options) {
     tie = tie.replace(pattern, `$1'${value}'`)
   }
   write(FILES.snapshot, snapshotText)
+  write(FILES.localSurface, surface)
   if (!jobOwned) write(FILES.releaseJob, jobText)
   write(FILES.plugin, pluginText)
   write(FILES.marketplace, marketplaceText)
@@ -336,6 +365,7 @@ function refresh(options) {
   const report = [`orthanc ${old?.orthanc_version ?? '(none)'} -> ${version}; plugin ${plugin.version} -> ${pluginVersion}; min_orthanc ${plugin.min_orthanc ?? '(none)'} -> ${min}`]
   report.push(`commands: ${old?.commands.length ?? 0} -> ${fresh.commands.length}; approval markers: ${before.size} -> ${after.size}`)
   report.push(jobOwned ? `${FILES.releaseJob}: the release job's, for v${version}; matches the manifest, left as it is` : `${FILES.releaseJob}: written for v${version}`)
+  report.push(`${FILES.localSurface}: regenerated (${localCommands.length} local commands)`)
   for (const [path, shape] of after) if (!before.has(path)) report.push(`  + ${path} ${shape}`)
   for (const [path, shape] of before) if (!after.has(path)) report.push(`  - ${path} ${shape}`)
   for (const [path, shape] of after) if (before.has(path) && before.get(path) !== shape) report.push(`  ~ ${path} ${before.get(path)} -> ${shape}`)
