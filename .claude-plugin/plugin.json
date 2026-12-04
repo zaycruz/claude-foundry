@@ -8,5 +8,9 @@
   "repository": "https://github.com/zaycruz/claude-foundry",
   "license": "MIT",
   "keywords": ["palantir", "foundry", "ontology", "orthanc"],
+  "icon": "./assets/icon.png",
+  "documentationUrl": "https://github.com/zaycruz/claude-foundry#readme",
+  "supportUrl": "https://github.com/zaycruz/claude-foundry/issues",
+  "network": { "hosts": ["*.palantirfoundry.com"] },
   "types": "./types/index.d.ts"
 }
