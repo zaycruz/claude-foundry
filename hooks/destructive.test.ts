@@ -2,8 +2,8 @@
 //
 // hooks/policy.ts read a single word: a mutation was destructive when the last
 // word of its command path was `delete`. Measured on the released orthanc
-// 0.7.11 agent-manifest the pin ties to (541 commands, 260 of them mutation or
-// local), 26 of those writes name an erasure in another word. 15 asked nobody
+// 0.7.11 agent-manifest (541 commands, 260 of them mutation or
+// local; the pin now ties to 0.7.18), 26 of those writes name an erasure in another word. 15 asked nobody
 // outside yolo — `marketplace installation uninstall` ("the plan previews what
 // is deleted"), `streams stream reset` ("Clear all records from the stream on a
 // branch"), `dataset transactions abort` ("discard its changes"), `devops draft
@@ -433,7 +433,7 @@ test('D11: the words the operator is told match the words the guard reads', asyn
   }
 })
 
-// Every one of the 51 command names in the pinned hooks/orthanc-snapshot.json
+// Every one of the 53 command names in the pinned hooks/orthanc-snapshot.json
 // that carries a word from the table, each read against that command's own
 // description in the released agent-manifest, plus the names a reader could
 // mistake for one. The table is copied rather than read because the plugin
@@ -446,7 +446,7 @@ test('D11: the words the operator is told match the words the guard reads', asyn
 //   jq -r '.commands[].path' hooks/orthanc-snapshot.json
 //     | grep -Ei '(^|[- _])(delete|remove|uninstall|purge|discard|clear|reset|revert|replace|repair|overwrite|truncate|abort|revoke|unprotect|destroy|wipe|erase)([- _]|$)'
 //     | wc -l
-const SURFACE_TRUE = 51
+const SURFACE_TRUE = 53
 const SURFACE: [string, boolean][] = [
   ['admin group delete', true],
   ['admin group member remove', true],
@@ -467,6 +467,8 @@ const SURFACE: [string, boolean][] = [
   ['dataset branches delete', true],
   ['dataset files delete', true],
   ['dataset transactions abort', true],
+  ['dev-console operations remove', true],
+  ['dev-console projects remove', true],
   ['dev-console scope remove', true],
   ['devops draft abort', true],
   ['global-branch remove-repo', true],
