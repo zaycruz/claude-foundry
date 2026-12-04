@@ -162,12 +162,67 @@
     {
       "auth": "bearer-token",
       "kind": "read-only",
+      "path": "aip-agents list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions cancel"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions content"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions continue"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions create"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions delete"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
       "path": "aip-agents sessions get"
     },
     {
       "auth": "bearer-token",
       "kind": "read-only",
       "path": "aip-agents sessions list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions list-all"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions rag-context"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions trace"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions update-title"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents versions get"
     },
     {
       "auth": "bearer-token",
@@ -459,6 +514,16 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute auth get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute auth set"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "mutation",
       "path": "compute configure"
     },
@@ -481,6 +546,16 @@
       "auth": "bearer-token",
       "kind": "mutation",
       "path": "compute execute"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute functions import"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute functions list"
     },
     {
       "auth": "bearer-token",
@@ -1053,8 +1128,53 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp disable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp enable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console mcp get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console operations get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations remove"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "read-only",
       "path": "dev-console osdk definition"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console projects get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects remove"
     },
     {
       "auth": "bearer-token",
@@ -1492,6 +1612,11 @@
     {
       "kind": "local",
       "path": "hello"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "language-models config"
     },
     {
       "auth": "bearer-token",
@@ -3109,7 +3234,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.13",
-  "orthanc_tag": "v0.7.13",
+  "min_orthanc": "0.7.19",
+  "orthanc_tag": "v0.7.19",
   "snapshot_version": 1
 }
