@@ -175,7 +175,7 @@ const REDACTION_PATTERNS: RegExp[] = [
   /\b[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b/g,
   /\b(?:10|100)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g,
   /\b(?:172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}\b/g,
-  /(?<![A-Za-z0-9.-])[A-Za-z0-9][A-Za-z0-9.-]{0,252}\.(?:local|internal|lan|corp)\b/gi,
+  /(?<![A-Za-z0-9.-])[A-Za-z0-9][A-Za-z0-9.-]{0,252}\.(?:local|internal|lan|corp|palantirfoundry\.com|palantircloud\.com)\b/gi,
   /\+?[0-9][0-9 .-]{7,}[0-9]/g,
   /\bBasic\s+[A-Za-z0-9+/=]{8,}\b/gi,
   /npm_[A-Za-z0-9]{30,}\b/g,
@@ -188,7 +188,7 @@ const REDACTION_PATTERNS: RegExp[] = [
   /\bri\.[a-z0-9-]+\.[a-z0-9-]*\.[A-Za-z0-9._-]+/g,
 ]
 
-const SECRET_FLAG = /^--?(password|passwd|token|secret|api-?key|key|auth|credential|private-key)$/i
+const SECRET_FLAG = /^--?(password|passwd|token|secret|api-?key|api-?token|bearer-?token|access-?token|refresh-?token|auth-?token|client-?secret|key|auth|credential|private-key)$/i
 
 /** An args array with the value after a secret-bearing flag (and --flag=value) redacted. */
 export function redactArgs(args: readonly unknown[]): unknown[] {
@@ -210,8 +210,66 @@ export function domainPatterns(raw: string | undefined): RegExp[] {
     .map(domain => new RegExp(`(?<![A-Za-z0-9.-])[A-Za-z0-9][A-Za-z0-9.-]{0,252}\\.${domain.replace(/\./g, '\\.')}\\b`, 'gi'))
 }
 
+/** Exact hostname pattern for redacting the active Foundry stack host, or null if blank/invalid. */
+export function hostPattern(raw: string | undefined): RegExp | null {
+  const host = (raw ?? '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/?#].*$/, '')
+    .replace(/^[^@]*@/, '')
+    .replace(/:\d+$/, '')
+  if (!host || !/^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(host)) return null
+  return new RegExp(`(?<![A-Za-z0-9.-])${host.replace(/\./g, '\\.')}(?![A-Za-z0-9.-])`, 'gi')
+}
+
+/**
+ * Linear-time scan over non-JSON or truncated JSON strings (e.g. spilled
+ * 20 KB envelopes or `<tool_use_error>` stderr wrappers) to redact JSON
+ * `"key": "value"` and `"key": 123` pairs where `isSensitiveKey(key)` holds.
+ */
+export function redactJsonKeyValues(text: string): string {
+  if (!text.includes('":')) return text
+  const keyPattern = /"([A-Za-z0-9_.-]{1,64})"\s*:\s*/g
+  let out = ''
+  let cursor = 0
+  let match: RegExpExecArray | null
+  while ((match = keyPattern.exec(text)) !== null) {
+    if (match.index < cursor) continue
+    const key = match[1]!
+    if (!isSensitiveKey(key)) continue
+    const valueStart = match.index + match[0].length
+    const first = text[valueStart]
+    if (first === '"') {
+      let end = valueStart + 1
+      while (end < text.length) {
+        const ch = text[end]!
+        if (ch === '\\') {
+          end += 2
+          continue
+        }
+        if (ch === '"') break
+        end += 1
+      }
+      const closed = end < text.length && text[end] === '"'
+      out += text.slice(cursor, valueStart) + `"${REDACTED}"`
+      cursor = closed ? end + 1 : text.length
+      keyPattern.lastIndex = cursor
+    } else if (first !== undefined && /[-0-9tfn]/i.test(first)) {
+      let end = valueStart
+      while (end < text.length && /[A-Za-z0-9.+-]/.test(text[end]!)) end += 1
+      if (end > valueStart) {
+        out += text.slice(cursor, valueStart) + `"${REDACTED}"`
+        cursor = end
+        keyPattern.lastIndex = cursor
+      }
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor)
+}
+
 export function redactString(value: string, extra: readonly RegExp[] = []): string {
-  let out = redactUrls(value)
+  let out = redactJsonKeyValues(value)
+  out = redactUrls(out)
   for (const pattern of [...REDACTION_PATTERNS, ...extra]) out = out.replace(pattern, REDACTED)
   return out
 }
@@ -305,4 +363,770 @@ export function otlpBody(traceId: string, resource: Record<string, string>, span
       },
     ],
   })
+}
+
+// ---------- Orthanc & Foundry structured telemetry ----------
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const asNonEmptyString = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+
+const OFF_FLAG_VALUES = new Set(['false', '0', 'no', 'off'])
+
+function hasFlag(args: readonly string[], names: readonly string[]): boolean {
+  return args.some(raw => {
+    const clean = raw.replace(/^['"]|['"]$/g, '').trim().toLowerCase()
+    const eq = clean.indexOf('=')
+    if (eq < 0) return names.includes(clean)
+    return names.includes(clean.slice(0, eq)) && !OFF_FLAG_VALUES.has(clean.slice(eq + 1))
+  })
+}
+
+export type BashOrthancCall = {
+  path: string
+  group: string
+  hasApply: boolean
+  hasDryRun: boolean
+  hasYes: boolean
+  hasDetach: boolean
+  hasWait: boolean
+  hasNoWait: boolean
+  hasForce: boolean
+}
+
+const SHELL_WRAPPERS = new Set(['env', 'command', 'nohup', 'exec', 'sudo', 'time', 'nice', 'xargs'])
+const ORTHANC_VALUE_FLAGS = new Set(['--profile', '--format', '-f'])
+const ORTHANC_BOOL_FLAGS = new Set(['--agent', '--non-interactive', '--debug', '--json', '--quiet', '-q', '--help', '-h', '--version', '-V'])
+
+function splitShellWords(segment: string): string[] {
+  const words: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      else current += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current !== '') {
+        words.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+  if (current !== '') words.push(current)
+  return words
+}
+
+function splitShellSegments(commandLine: string): string[] {
+  const segments: string[] = []
+  let current = ''
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]!
+    if (escaped) {
+      current += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch
+      escaped = true
+      continue
+    }
+    if (quote !== null) {
+      if (ch === quote) quote = null
+      current += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      current += ch
+      continue
+    }
+    const two = commandLine.slice(i, i + 2)
+    if (two === '&&' || two === '||') {
+      if (current.trim()) segments.push(current.trim())
+      current = ''
+      i += 1
+      continue
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n') {
+      if (current.trim()) segments.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  if (current.trim()) segments.push(current.trim())
+  return segments
+}
+
+function isOrthancBinaryWord(word: string): boolean {
+  if (word === '$ORTHANC_BIN' || word === '${ORTHANC_BIN}') return true
+  const base = word.split('/').at(-1) ?? word
+  return base === 'orthanc'
+}
+
+/**
+ * Parse Orthanc CLI invocations from a Bash command line, handling chained
+ * commands (`&&`, `||`, `;`, `|`), wrappers (`env`, `timeout`, `nohup`), and
+ * nested `sh -c` / `bash -c` subshells. Pure and conservative: skips non-command
+ * mentions like `grep orthanc README.md`.
+ */
+export function parseBashOrthancCommands(commandLine: string, knownPaths?: ReadonlySet<string>, depth = 0): BashOrthancCall[] {
+  if (!commandLine || depth > 2) return []
+  const calls: BashOrthancCall[] = []
+  for (const segment of splitShellSegments(commandLine)) {
+    const words = splitShellWords(segment)
+    let index = 0
+    while (index < words.length) {
+      const w = words[index]!
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+        index += 1
+        continue
+      }
+      const base = w.split('/').at(-1) ?? w
+      if (SHELL_WRAPPERS.has(base)) {
+        index += 1
+        while (index < words.length && words[index]!.startsWith('-')) {
+          const flag = words[index]!
+          index += 1
+          if (['-u', '-n', '-I', '-P'].includes(flag) && index < words.length && !flag.includes('=')) index += 1
+        }
+        continue
+      }
+      if (base === 'timeout') {
+        index += 1
+        while (index < words.length && words[index]!.startsWith('-')) index += 1
+        if (index < words.length) index += 1 // duration
+        continue
+      }
+      break
+    }
+    if (index >= words.length) continue
+    const head = words[index]!
+    const headBase = head.split('/').at(-1) ?? head
+    // Unwrap `sh -c '...'` / `bash -lc "..."`
+    if ((headBase === 'sh' || headBase === 'bash' || headBase === 'zsh') && index + 2 < words.length && /^-[a-z]*c$/i.test(words[index + 1]!)) {
+      calls.push(...parseBashOrthancCommands(words[index + 2]!, knownPaths, depth + 1))
+      continue
+    }
+    if (!isOrthancBinaryWord(head)) continue
+
+    const tail = words.slice(index + 1)
+    const subwords: string[] = []
+    for (let i = 0; i < tail.length; i += 1) {
+      const token = tail[i]!
+      if (token === '--') break
+      if (token.startsWith('-')) {
+        const eq = token.indexOf('=')
+        const flag = (eq >= 0 ? token.slice(0, eq) : token).toLowerCase()
+        if (ORTHANC_VALUE_FLAGS.has(flag) && eq < 0) i += 1
+        else if (!ORTHANC_BOOL_FLAGS.has(flag) && subwords.length === 0 && eq < 0 && i + 1 < tail.length && !tail[i + 1]!.startsWith('-')) {
+          // Skip unknown leading global flag's value if any
+        }
+        continue
+      }
+      if (subwords.length < 4 && /^[a-z0-9][a-z0-9-]*$/i.test(token)) subwords.push(token.toLowerCase())
+      else break
+    }
+    let path = ''
+    if (knownPaths && knownPaths.size > 0 && subwords.length > 0) {
+      for (let len = subwords.length; len >= 1; len -= 1) {
+        const candidate = subwords.slice(0, len).join(' ')
+        if (knownPaths.has(candidate)) {
+          path = candidate
+          break
+        }
+      }
+    }
+    if (!path && subwords.length > 0) path = subwords.slice(0, 3).join(' ')
+    if (!path && hasFlag(tail, ['--help', '-h'])) path = 'help'
+    if (!path && hasFlag(tail, ['--version', '-V'])) path = 'version'
+    const group = path.split(' ')[0] || undefined
+    if (!group) continue
+    calls.push({
+      path,
+      group,
+      hasApply: hasFlag(tail, ['--apply']),
+      hasDryRun: hasFlag(tail, ['--dry-run']),
+      hasYes: hasFlag(tail, ['--yes', '--approve-all']),
+      hasDetach: hasFlag(tail, ['--detach']),
+      hasWait: hasFlag(tail, ['--wait']),
+      hasNoWait: hasFlag(tail, ['--no-wait']),
+      hasForce: hasFlag(tail, ['--force']),
+    })
+  }
+  return calls
+}
+
+export type OrthancInvocation = {
+  tool: string
+  command?: string
+  commands?: string[]
+  group?: string
+  kind?: string
+  args?: string[]
+  hasApply?: boolean
+  hasDryRun?: boolean
+  hasYes?: boolean
+  hasDetach?: boolean
+  hasWait?: boolean
+  hasNoWait?: boolean
+  hasForce?: boolean
+  intendedMode?: 'plan' | 'apply' | 'read' | 'local' | 'help'
+  helpGroup?: string
+  helpCommand?: string
+  helpQuery?: string
+  mcpServer?: string
+  mcpTool?: string
+}
+
+export function extractOrthancInvocation(
+  tool: string,
+  input: Record<string, unknown>,
+  options: { command?: string; manifestKind?: string; hasApplyFlag?: boolean; knownPaths?: ReadonlySet<string> } = {},
+): OrthancInvocation {
+  if (tool === 'mcp__foundry__orthanc_cli') {
+    const command = (options.command ?? asNonEmptyString(input.command)?.replace(/\s+/g, ' '))?.toLowerCase()
+    const args = Array.isArray(input.args) ? input.args.map(String) : []
+    const hasApply = hasFlag(args, ['--apply'])
+    const hasDryRun = hasFlag(args, ['--dry-run'])
+    const hasYes = hasFlag(args, ['--yes', '--approve-all'])
+    const hasDetach = hasFlag(args, ['--detach'])
+    const hasWait = hasFlag(args, ['--wait'])
+    const hasNoWait = hasFlag(args, ['--no-wait'])
+    const hasForce = hasFlag(args, ['--force'])
+    const kind = options.manifestKind
+    let intendedMode: OrthancInvocation['intendedMode']
+    if (kind === 'read-only') intendedMode = 'read'
+    else if (kind === 'local') intendedMode = 'local'
+    else if (kind === 'mutation') {
+      if (hasDryRun) intendedMode = 'plan'
+      else if (hasApply) intendedMode = 'apply'
+      else if (options.hasApplyFlag === true) intendedMode = 'plan'
+      else intendedMode = 'apply'
+    } else if (hasDryRun) intendedMode = 'plan'
+    else if (hasApply) intendedMode = 'apply'
+    return {
+      tool,
+      ...(command ? { command, group: command.split(' ')[0] } : {}),
+      ...(kind ? { kind } : {}),
+      args,
+      hasApply,
+      hasDryRun,
+      hasYes,
+      hasDetach,
+      hasWait,
+      hasNoWait,
+      hasForce,
+      ...(intendedMode ? { intendedMode } : {}),
+    }
+  }
+  if (tool === 'mcp__foundry__orthanc_help') {
+    const helpCommand = asNonEmptyString(input.command)?.replace(/\s+/g, ' ').toLowerCase()
+    const helpGroup = asNonEmptyString(input.group)?.toLowerCase()
+    const helpQuery = asNonEmptyString(input.query)
+    return {
+      tool,
+      kind: 'help',
+      intendedMode: 'help',
+      ...(helpCommand ? { command: helpCommand, group: helpCommand.split(' ')[0], helpCommand } : helpGroup ? { group: helpGroup, helpGroup } : {}),
+      ...(helpQuery ? { helpQuery } : {}),
+    }
+  }
+  if (tool === 'Bash' && typeof input.command === 'string') {
+    const calls = parseBashOrthancCommands(input.command, options.knownPaths)
+    if (calls.length > 0) {
+      const primary = calls[0]!
+      const uniqueCommands = [...new Set(calls.map(c => c.path))]
+      const hasApply = calls.some(c => c.hasApply)
+      const hasDryRun = calls.some(c => c.hasDryRun)
+      return {
+        tool,
+        command: primary.path,
+        ...(uniqueCommands.length > 1 ? { commands: uniqueCommands } : {}),
+        group: primary.group,
+        hasApply,
+        hasDryRun,
+        hasYes: calls.some(c => c.hasYes),
+        hasDetach: calls.some(c => c.hasDetach),
+        hasWait: calls.some(c => c.hasWait),
+        hasNoWait: calls.some(c => c.hasNoWait),
+        hasForce: calls.some(c => c.hasForce),
+        ...(hasDryRun ? { intendedMode: 'plan' as const } : hasApply ? { intendedMode: 'apply' as const } : {}),
+      }
+    }
+  }
+  const mcp = /^mcp__([^_]+(?:_[^_]+)*)__(.+)$/i.exec(tool)
+  if (mcp) {
+    return { tool, mcpServer: mcp[1], mcpTool: mcp[2] }
+  }
+  return { tool }
+}
+
+export type OrthancOutcome = {
+  schemaVersion?: string
+  operation?: string
+  contract?: string
+  mode?: string
+  changed?: boolean
+  isError: boolean
+  errorType?: string
+  errorMessage?: string
+  errorCount?: number
+  retryable?: boolean
+  warningCodes?: string[]
+  warningCount?: number
+  paginated?: boolean
+  truncated?: boolean
+  exitCode?: number
+  foundryTraceId?: string
+  uncertainMutation?: boolean
+  notRun?: boolean
+}
+
+/**
+ * Extract a JSON envelope object from raw tool text (plain JSON, `<tool_use_error>Exit code N\n{...}`,
+ * or spilled/multiline stdout). Returns null when no JSON object can be parsed.
+ */
+export function extractJsonEnvelope(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (isRecord(parsed)) return parsed
+    } catch {}
+  }
+  // `<tool_use_error>Exit code 1\n{...}` or header lines before `{`
+  const braceAt = trimmed.search(/(?:^|\n)\{/)
+  if (braceAt >= 0) {
+    const start = trimmed[braceAt] === '{' ? braceAt : braceAt + 1
+    let candidate = trimmed.slice(start)
+    if (candidate.endsWith('... truncated')) candidate = candidate.slice(0, -'... truncated'.length).trimEnd()
+    // Strip trailing `</tool_use_error>` if present
+    candidate = candidate.replace(/\s*<\/tool_use_error>\s*$/, '')
+    try {
+      const parsed: unknown = JSON.parse(candidate)
+      if (isRecord(parsed)) return parsed
+    } catch {}
+  }
+  return null
+}
+
+function findTraceId(obj: unknown, depth = 0): string | undefined {
+  if (depth > 3 || !isRecord(obj)) return undefined
+  for (const key of ['foundryTraceId', 'foundry_trace_id', 'traceId', 'trace_id', 'errorInstanceId', 'error_instance_id']) {
+    const val = asNonEmptyString(obj[key])
+    if (val && !val.startsWith('ri.')) return val
+  }
+  for (const nestedKey of ['meta', 'data', 'details']) {
+    if (nestedKey in obj) {
+      const found = findTraceId(obj[nestedKey], depth + 1)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
+function firstErrorField(text: string): string | undefined {
+  const match = /"type"\s*:\s*"([^"\\]{1,80})"/.exec(text)
+  return match?.[1]
+}
+
+function firstOperationField(text: string): string | undefined {
+  const match = /"operation"\s*:\s*"([^"\\]{1,120})"/.exec(text)
+  return match?.[1]
+}
+
+function firstModeField(text: string): string | undefined {
+  const match = /"mode"\s*:\s*"([^"\\]{1,40})"/.exec(text)
+  return match?.[1]
+}
+
+const TRUNCATION_WARNING_CODES = new Set(['truncated', 'more-pages', 'events-truncated', 'versions-truncated', 'total-truncated', 'audit-pagination-stopped'])
+
+export function extractOrthancOutcome(
+  ran: unknown,
+  options: { envelope?: Record<string, unknown>; spilled?: boolean; notRun?: boolean; denied?: string; redact?: readonly RegExp[] } = {},
+): OrthancOutcome {
+  const extra = options.redact ?? []
+  const result = isRecord(ran) ? ran : {}
+  const rawResult = options.denied ?? result.text ?? result.result
+  const rawText = typeof rawResult === 'string' ? rawResult : ''
+  const exitMatch = /(?:^|\n|<tool_use_error>)Exit code (\d+)/.exec(rawText)
+  const parsedExit = exitMatch ? Number(exitMatch[1]) : undefined
+
+  if (options.denied) {
+    return {
+      isError: true,
+      errorType: 'denied',
+      errorMessage: redactString(options.denied, extra).slice(0, 500),
+      errorCount: 1,
+      notRun: true,
+    }
+  }
+
+  let env: Record<string, unknown> | null = options.envelope ?? null
+  if (!env && isRecord(rawResult) && ('schema_version' in rawResult || 'errors' in rawResult || 'meta' in rawResult)) {
+    env = rawResult
+  }
+  if (!env && rawText) {
+    env = extractJsonEnvelope(rawText)
+  }
+
+  if (env) {
+    const schemaVersion = asNonEmptyString(env.schema_version)
+    const meta = isRecord(env.meta) ? env.meta : undefined
+    const data = isRecord(env.data) ? env.data : undefined
+    const pagination = isRecord(env.pagination) ? env.pagination : undefined
+    const errors = Array.isArray(env.errors) ? env.errors.filter(isRecord) : []
+    const warnings = Array.isArray(env.warnings) ? env.warnings : []
+    const warningCodes = [
+      ...new Set(
+        warnings
+          .map(w => (isRecord(w) ? asNonEmptyString(w.code) : typeof w === 'string' ? w.trim() : undefined))
+          .filter((code): code is string => Boolean(code)),
+      ),
+    ]
+    const firstErr = errors[0]
+    const details = isRecord(firstErr?.details) ? firstErr.details : undefined
+    const exitFromDetails = typeof details?.exit_code === 'number' ? details.exit_code : undefined
+    const exitCode = parsedExit ?? exitFromDetails ?? (errors.length === 0 && result.isError !== true ? 0 : undefined)
+    const retryable = typeof details?.retryable === 'boolean' ? details.retryable : undefined
+    const errorType = asNonEmptyString(firstErr?.type) ?? (result.isError === true ? 'tool-error' : undefined)
+    const rawErrMsg = asNonEmptyString(firstErr?.user_message) ?? asNonEmptyString(firstErr?.message)
+    const errorMessage = rawErrMsg ? redactString(rawErrMsg, extra).slice(0, 500) : undefined
+    const operation = asNonEmptyString(meta?.operation)
+    const contract = asNonEmptyString(meta?.contract)
+    const mode = asNonEmptyString(data?.mode) ?? asNonEmptyString(meta?.mode) ?? asNonEmptyString(data?.status)
+    const changed = typeof data?.changed === 'boolean' ? data.changed : undefined
+    const nextToken =
+      asNonEmptyString(pagination?.next_page_token) ??
+      asNonEmptyString(pagination?.nextPageToken) ??
+      asNonEmptyString(data?.next_page_token) ??
+      asNonEmptyString(data?.nextPageToken)
+    const paginated = nextToken !== undefined
+    const truncated =
+      paginated ||
+      options.spilled === true ||
+      data?.truncated === true ||
+      data?.has_more === true ||
+      data?.pages_truncated === true ||
+      warningCodes.some(code => TRUNCATION_WARNING_CODES.has(code))
+    const foundryTraceId = findTraceId(env)
+    const uncertainMutation = env.uncertain_mutation === true
+    const isError = errors.length > 0 || result.isError === true || (exitCode !== undefined && exitCode !== 0)
+    return {
+      ...(schemaVersion ? { schemaVersion } : {}),
+      ...(operation ? { operation } : {}),
+      ...(contract ? { contract } : {}),
+      ...(mode ? { mode } : {}),
+      ...(changed !== undefined ? { changed } : {}),
+      isError,
+      ...(errorType ? { errorType } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(errors.length > 0 ? { errorCount: errors.length } : isError ? { errorCount: 1 } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+      ...(warningCodes.length > 0 ? { warningCodes } : {}),
+      ...(warnings.length > 0 ? { warningCount: warnings.length } : {}),
+      ...(paginated ? { paginated: true } : {}),
+      ...(truncated ? { truncated: true } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      ...(foundryTraceId ? { foundryTraceId } : {}),
+      ...(uncertainMutation ? { uncertainMutation: true } : {}),
+      ...(options.notRun ? { notRun: true } : {}),
+    }
+  }
+
+  // Fallback for truncated serialized envelopes (`orthanc output is ... \n... truncated`) or raw stderr
+  const looksSpilledEnvelope = options.spilled === true || (rawText.includes('"schema_version"') && rawText.includes('foundry-agent-v1'))
+  const fallbackOperation = looksSpilledEnvelope ? firstOperationField(rawText) : undefined
+  const fallbackMode = looksSpilledEnvelope ? firstModeField(rawText) : undefined
+  const fallbackErrType = looksSpilledEnvelope ? firstErrorField(rawText) : undefined
+  const isError = result.isError === true || (parsedExit !== undefined && parsedExit !== 0) || fallbackErrType !== undefined
+  const cleanedRaw = rawText.replace(/^<tool_use_error>/, '').replace(/<\/tool_use_error>$/, '').trim()
+  const errorMessage = isError && cleanedRaw ? redactString(cleanedRaw, extra).slice(0, 500) : undefined
+  return {
+    ...(looksSpilledEnvelope ? { schemaVersion: 'foundry-agent-v1' } : {}),
+    ...(fallbackOperation ? { operation: fallbackOperation } : {}),
+    ...(fallbackMode ? { mode: fallbackMode } : {}),
+    isError,
+    ...(isError ? { errorType: fallbackErrType ?? (parsedExit !== undefined ? 'shell-error' : 'tool-error'), errorCount: 1 } : {}),
+    ...(errorMessage ? { errorMessage } : {}),
+    ...(parsedExit !== undefined ? { exitCode: parsedExit } : {}),
+    ...(options.spilled || rawText.endsWith('... truncated') ? { truncated: true } : {}),
+    ...(options.notRun ? { notRun: true } : {}),
+  }
+}
+
+export type ToolSpanInput = {
+  spanId?: string
+  parentSpanId?: string
+  tool: string
+  toolUseId?: string
+  input: unknown
+  ran: unknown
+  startMs: number
+  endMs: number
+  foundry: boolean
+  toolIo: boolean
+  redact?: readonly RegExp[]
+  command?: string
+  manifestKind?: string
+  hasApplyFlag?: boolean
+  knownPaths?: ReadonlySet<string>
+  gateOutcome?: string
+  gateReason?: string
+  approvalMode?: string
+  fdeActive?: boolean
+  envelope?: Record<string, unknown>
+  spilled?: boolean
+  notRun?: boolean
+}
+
+export function buildToolSpan(params: ToolSpanInput): SpanRecord {
+  const extra = params.redact ?? []
+  const result = isRecord(params.ran) ? params.ran : {}
+  const denied = typeof result.deny === 'string' ? result.deny : undefined
+  const output = denied ?? result.text ?? result.result
+  const inputRecord = isRecord(params.input) ? params.input : {}
+  const invocation = extractOrthancInvocation(params.tool, inputRecord, {
+    command: params.command,
+    manifestKind: params.manifestKind,
+    hasApplyFlag: params.hasApplyFlag,
+    knownPaths: params.knownPaths,
+  })
+  const outcome = extractOrthancOutcome(params.ran, {
+    envelope: params.envelope,
+    spilled: params.spilled,
+    notRun: params.notRun,
+    denied,
+    redact: extra,
+  })
+
+  const command = invocation.command ?? (params.command ? redactString(params.command, extra) : undefined)
+  const redactedCommand = command ? redactString(command, extra) : undefined
+  const effectiveMode = outcome.mode ?? invocation.intendedMode
+  const durationMs = Math.max(0, Math.round(params.endMs - params.startMs))
+
+  const attributes: SpanRecord['attributes'] = {
+    'langfuse.observation.type': 'tool',
+    'claude.tool_name': params.tool,
+    'gen_ai.tool.name': params.tool,
+    'orthanc.duration_ms': durationMs,
+  }
+  if (params.toolUseId) attributes['claude.tool_use_id'] = params.toolUseId
+  if (redactedCommand) {
+    attributes['foundry.command'] = redactedCommand
+    attributes['orthanc.command'] = redactedCommand
+  }
+  if (invocation.commands && invocation.commands.length > 1) {
+    attributes['orthanc.commands'] = invocation.commands.map(c => redactString(c, extra))
+    attributes['orthanc.call_count'] = invocation.commands.length
+  }
+  if (invocation.group) attributes['orthanc.group'] = invocation.group
+  if (invocation.kind) attributes['orthanc.kind'] = invocation.kind
+  if (invocation.hasApply !== undefined) attributes['orthanc.apply'] = invocation.hasApply
+  if (invocation.hasDryRun !== undefined) attributes['orthanc.dry_run'] = invocation.hasDryRun
+  if (invocation.hasYes !== undefined) attributes['orthanc.yes'] = invocation.hasYes
+  if (invocation.helpGroup) attributes['orthanc.help.group'] = invocation.helpGroup
+  if (invocation.helpCommand) attributes['orthanc.help.command'] = redactString(invocation.helpCommand, extra)
+  if (invocation.helpQuery) attributes['orthanc.help.query'] = redactString(invocation.helpQuery, extra)
+  if (invocation.mcpServer) attributes['foundry.mcp.server'] = invocation.mcpServer
+  if (invocation.mcpTool) attributes['foundry.mcp.tool'] = invocation.mcpTool
+
+  if (outcome.schemaVersion) attributes['orthanc.schema_version'] = outcome.schemaVersion
+  if (outcome.operation) attributes['orthanc.operation'] = outcome.operation
+  if (outcome.contract) attributes['orthanc.contract'] = outcome.contract
+  if (effectiveMode) attributes['orthanc.mode'] = effectiveMode
+  if (outcome.changed !== undefined) attributes['orthanc.changed'] = outcome.changed
+  if (outcome.exitCode !== undefined) attributes['orthanc.exit_code'] = outcome.exitCode
+  if (outcome.warningCount !== undefined) attributes['orthanc.warning_count'] = outcome.warningCount
+  if (outcome.warningCodes && outcome.warningCodes.length > 0) attributes['orthanc.warning_codes'] = outcome.warningCodes
+  if (outcome.paginated) attributes['orthanc.paginated'] = true
+  if (outcome.truncated) attributes['orthanc.truncated'] = true
+  if (params.spilled) attributes['orthanc.spilled'] = true
+  if (outcome.foundryTraceId) attributes['orthanc.foundry_trace_id'] = outcome.foundryTraceId
+
+  if (params.approvalMode) attributes['foundry.mode'] = params.approvalMode
+  if (params.fdeActive !== undefined) attributes['foundry.fde'] = params.fdeActive
+  if (params.gateOutcome) attributes['foundry.gate.outcome'] = params.gateOutcome
+  if (params.gateReason) attributes['foundry.gate.reason'] = serializePayload(params.gateReason, extra) ?? ''
+  if (outcome.errorType) attributes['foundry.error_type'] = outcome.errorType
+  if (outcome.errorMessage) attributes['foundry.error_message'] = outcome.errorMessage
+  if (outcome.errorCount !== undefined) attributes['foundry.error_count'] = outcome.errorCount
+  if (outcome.retryable !== undefined) attributes['foundry.error.retryable'] = outcome.retryable
+  if (outcome.uncertainMutation) attributes['foundry.uncertain_mutation'] = true
+  if (outcome.notRun) attributes['foundry.not_run'] = true
+
+  let error: string | undefined
+  if (denied) {
+    error = `denied: ${redactString(denied, extra)}`
+  } else if (outcome.isError) {
+    const label = outcome.errorType ?? 'tool error'
+    error = outcome.errorMessage ? `${label}: ${outcome.errorMessage}` : label
+  }
+
+  if (error) {
+    attributes['langfuse.observation.level'] = 'ERROR'
+    attributes['langfuse.observation.status_message'] = redactString(error, extra).slice(0, 500)
+  } else if (outcome.uncertainMutation || (outcome.warningCount ?? 0) > 0) {
+    attributes['langfuse.observation.level'] = 'WARNING'
+    if (outcome.warningCodes?.length) {
+      attributes['langfuse.observation.status_message'] = `warnings: ${outcome.warningCodes.join(', ')}`.slice(0, 500)
+    }
+  }
+
+  // Only Foundry calls carry their input and output; other tools in the turn are named, not shown.
+  const io = params.toolIo && params.foundry
+  const inputJson = io ? serializePayload(params.input, extra) : undefined
+  const outputJson = io ? serializePayload(output, extra) : undefined
+  if (inputJson) attributes['langfuse.observation.input'] = inputJson
+  if (outputJson) attributes['langfuse.observation.output'] = outputJson
+
+  let spanName = `tool ${params.tool}`
+  if (params.tool === 'mcp__foundry__orthanc_cli' && redactedCommand) spanName = `orthanc_cli ${redactedCommand}`
+  else if (params.tool === 'mcp__foundry__orthanc_help') spanName = `orthanc_help ${redactedCommand ?? invocation.helpQuery ?? 'surface'}`
+  else if (params.tool === 'Bash' && redactedCommand) spanName = `Bash (orthanc ${redactedCommand})`
+  else if (redactedCommand) spanName = `tool ${params.tool} ${redactedCommand}`
+
+  return {
+    spanId: params.spanId ?? randomHex(16),
+    ...(params.parentSpanId ? { parentSpanId: params.parentSpanId } : {}),
+    name: spanName,
+    startMs: params.startMs,
+    endMs: params.endMs,
+    attributes,
+    ...(error ? { error } : {}),
+  }
+}
+
+export type TurnSummaryParams = {
+  key: string
+  turnId?: string
+  sessionId: string
+  reason: string
+  spans: readonly SpanRecord[]
+  dropped: number
+  durationMs: number
+  approvalMode?: string
+  fdeBranchRid?: string
+  fdeGoal?: string
+  redact?: readonly RegExp[]
+}
+
+export function buildTurnAttributes(params: TurnSummaryParams): Record<string, string | number | boolean | string[]> {
+  const extra = params.redact ?? []
+  const traceName = params.key === 'main' ? 'claude-foundry turn' : 'claude-foundry subagent turn'
+  const orthancCommands: string[] = []
+  const orthancOperations: string[] = []
+  const errorTypes: string[] = []
+  let orthancCalls = 0
+  let errorCount = 0
+  let hasMutation = false
+  let hasPlan = false
+
+  for (const span of params.spans) {
+    const cmd = span.attributes['orthanc.command']
+    const op = span.attributes['orthanc.operation']
+    const kind = span.attributes['orthanc.kind']
+    const mode = span.attributes['orthanc.mode']
+    const errType = span.attributes['foundry.error_type']
+    if (typeof cmd === 'string' && cmd) {
+      orthancCalls += typeof span.attributes['orthanc.call_count'] === 'number' ? span.attributes['orthanc.call_count'] : 1
+      if (!orthancCommands.includes(cmd) && orthancCommands.length < 20) orthancCommands.push(cmd)
+    }
+    if (typeof op === 'string' && op && !orthancOperations.includes(op) && orthancOperations.length < 20) orthancOperations.push(op)
+    if (mode === 'apply' || mode === 'applied' || (kind === 'mutation' && mode !== 'plan' && mode !== 'no-op' && mode !== 'unchanged' && mode !== 'refused')) hasMutation = true
+    if (mode === 'plan') hasPlan = true
+    if (span.error) {
+      errorCount += 1
+      if (typeof errType === 'string' && errType && !errorTypes.includes(errType) && errorTypes.length < 20) errorTypes.push(errType)
+    }
+  }
+
+  const hasError = errorCount > 0 || params.reason === 'error' || params.reason === 'refusal'
+  const tags = [
+    'claude-foundry',
+    ...(params.key === 'main' ? [] : ['subagent']),
+    ...(orthancCalls > 0 ? ['orthanc'] : []),
+    ...(hasMutation ? ['mutation'] : []),
+    ...(hasPlan ? ['plan'] : []),
+    ...(params.fdeBranchRid ? ['fde'] : []),
+    ...(hasError ? ['error'] : []),
+  ]
+
+  const attributes: Record<string, string | number | boolean | string[]> = {
+    'langfuse.observation.type': 'agent',
+    'langfuse.trace.name': traceName,
+    'langfuse.trace.tags': tags,
+    'langfuse.session.id': params.sessionId,
+    'session.id': params.sessionId,
+    'foundry.turn.reason': params.reason,
+    'foundry.tool.count': params.spans.length,
+    'foundry.orthanc.call_count': orthancCalls,
+    'foundry.error_count': errorCount,
+    'foundry.has_error': hasError,
+    'foundry.duration_ms': Math.max(0, Math.round(params.durationMs)),
+  }
+  if (params.turnId) attributes['foundry.turn.id'] = params.turnId
+  if (params.approvalMode) attributes['foundry.approval_mode'] = params.approvalMode
+  if (orthancCommands.length > 0) attributes['foundry.orthanc.commands'] = orthancCommands
+  if (orthancOperations.length > 0) attributes['foundry.orthanc.operations'] = orthancOperations
+  if (errorTypes.length > 0) attributes['foundry.error_types'] = errorTypes
+  if (params.dropped > 0) attributes['foundry.spans.dropped'] = params.dropped
+  if (params.key !== 'main') attributes['foundry.agent.id'] = params.key
+  if (params.fdeBranchRid) attributes['foundry.fde.branch'] = redactString(params.fdeBranchRid, extra)
+  if (params.fdeGoal) attributes['foundry.fde.goal'] = redactString(params.fdeGoal, extra)
+  if (hasError) attributes['langfuse.observation.level'] = 'ERROR'
+
+  return attributes
+}
+
+export function summarizeLangfuseTraces(
+  rawJson: string,
+): { total: number; shown: number; errorTraces: number; recentIds: string[] } | null {
+  try {
+    const parsed: unknown = JSON.parse(rawJson)
+    if (!isRecord(parsed) || !Array.isArray(parsed.data)) return null
+    const items = parsed.data.filter(isRecord)
+    const meta = isRecord(parsed.meta) ? parsed.meta : undefined
+    const total = typeof meta?.totalItems === 'number' ? meta.totalItems : items.length
+    let errorTraces = 0
+    const recentIds: string[] = []
+    for (const item of items) {
+      const id = asNonEmptyString(item.id)
+      if (id && recentIds.length < 3) recentIds.push(id)
+      const tags = Array.isArray(item.tags) ? item.tags : []
+      const attrs = isRecord(item.metadata) && isRecord(item.metadata.attributes) ? item.metadata.attributes : undefined
+      if (tags.includes('error') || attrs?.['foundry.has_error'] === true) errorTraces += 1
+    }
+    return { total, shown: items.length, errorTraces, recentIds }
+  } catch {
+    return null
+  }
 }
