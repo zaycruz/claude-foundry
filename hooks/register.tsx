@@ -117,7 +117,10 @@ import {
   wouldWriteOnStack,
 } from './policy'
 import {
+  buildToolSpan,
+  buildTurnAttributes,
   domainPatterns,
+  hostPattern,
   langfuseApiBase,
   otlpBody,
   parseEnvFile,
@@ -126,6 +129,7 @@ import {
   resourceAttributes,
   serializePayload,
   type SpanRecord,
+  summarizeLangfuseTraces,
   type TraceConfig,
   type TraceEnv,
   traceConfig,
@@ -388,6 +392,7 @@ async function storedScopes($: EngineInterface): Promise<Record<string, unknown>
 }
 
 async function saveScope($: EngineInterface, scope: FoundryScope): Promise<void> {
+  updateActiveHost(scope.host)
   const next = { ...scope, updatedAt: new Date().toISOString() }
   await $.state.set(SCOPE, next)
   await $.store.set('scopes', { ...(await storedScopes($)), [next.profile]: next })
@@ -458,6 +463,7 @@ async function startupScope($: EngineInterface): Promise<void> {
     return
   }
   const scope = normalizeScope((await storedScopes($))[chosen.name], chosen.name, chosen.host)
+  updateActiveHost(chosen.host || scope.host)
   await $.env.set('FOUNDRY_PROFILE', chosen.name)
   await $.state.set(SCOPE, { ...scope, host: chosen.host || scope.host })
 }
@@ -603,16 +609,49 @@ async function xdgConfigHome($: EngineInterface): Promise<string> {
 // subprocess; keys and headers stay in the mod's memory and are never shown.
 // Tracing never changes a gate outcome and never blocks a turn.
 type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string }
-type TurnTrace = { traceId: string; rootSpanId: string; startMs: number; prompt: string; spans: SpanRecord[]; touched: boolean; dropped: number }
-type GateNote = { outcome?: string; reason?: string; command?: string; foundry: boolean }
+type TurnTrace = {
+  traceId: string
+  rootSpanId: string
+  turnId?: string
+  startMs: number
+  prompt: string
+  spans: SpanRecord[]
+  touched: boolean
+  dropped: number
+}
+type GateNote = {
+  outcome?: string
+  reason?: string
+  command?: string
+  manifestKind?: string
+  hasApplyFlag?: boolean
+  knownPaths?: ReadonlySet<string>
+  approvalMode?: string
+  fdeActive?: boolean
+  envelope?: Record<string, unknown>
+  spilled?: boolean
+  notRun?: boolean
+  foundry: boolean
+}
 let tracing: Tracing | null = null
+let activeHostPattern: RegExp | null = null
 let literalNote = ''
 let tracingNote = 'off: no OTLP endpoint or Langfuse keys configured'
-let lastExport: { traceId: string; status: string; atMs: number } | null = null
+let lastExport: { traceId: string; status: string; atMs: number; error?: string } | null = null
+let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
 const turnTraces = new Map<string, TurnTrace>()
 const ENV_FILE_TIMEOUT_MS = 10_000
 const MAX_SPANS = 200
 const STALE_TURN_MS = 3_600_000
+
+function updateActiveHost(host: string | undefined): void {
+  activeHostPattern = hostPattern(host)
+}
+
+function activeRedactPatterns(): RegExp[] {
+  if (!tracing) return activeHostPattern ? [activeHostPattern] : []
+  return activeHostPattern ? [...tracing.redact, activeHostPattern] : tracing.redact
+}
 
 // Read as data (parseEnvFile), never sourced. 1Password references resolve
 // through `op read` by argv, in-process; the values never reach the model.
@@ -683,48 +722,51 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
   tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
 }
 
-function startTurn(key: string, prompt: string, nowMs: number): TurnTrace {
+function startTurn(key: string, prompt: string, nowMs: number, turnId?: string): TurnTrace {
   for (const [stale, turn] of turnTraces) if (stale !== 'main' && nowMs - turn.startMs > STALE_TURN_MS) turnTraces.delete(stale)
-  const turn = { traceId: randomHex(32), rootSpanId: randomHex(16), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0 }
+  const turn: TurnTrace = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(turnId ? { turnId } : {}), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0 }
   turnTraces.set(key, turn)
   return turn
 }
 
-function recordTool(key: string, tool: string, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number): void {
+function recordTool(key: string, tool: string, toolUseId: string | undefined, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number): void {
   if (tracing === null) return
   const turn = turnTraces.get(key) ?? startTurn(key, '', startMs)
   turn.touched ||= note.foundry
+  sessionStats.toolCalls += 1
   if (turn.spans.length >= MAX_SPANS) {
     turn.dropped += 1
     return
   }
-  const result = (ran ?? {}) as Record<string, unknown>
-  const denied = typeof result.deny === 'string' ? result.deny : undefined
-  const output = denied ?? result.text ?? result.result
-  // Only Foundry calls carry their input and output; other tools in the turn are named, not shown.
-  const io = tracing.config.toolIo && note.foundry
-  const attributes: SpanRecord['attributes'] = {
-    'langfuse.observation.type': 'tool',
-    'gen_ai.tool.name': tool,
-    ...(note.command ? { 'foundry.command': redactString(note.command, tracing.redact) } : {}),
-    ...(note.outcome ? { 'foundry.gate.outcome': note.outcome } : {}),
-    ...(note.reason ? { 'foundry.gate.reason': serializePayload(note.reason, tracing.redact) ?? '' } : {}),
-  }
-  const inputJson = io ? serializePayload(input, tracing.redact) : undefined
-  const outputJson = io ? serializePayload(output, tracing.redact) : undefined
-  if (inputJson) attributes['langfuse.observation.input'] = inputJson
-  if (outputJson) attributes['langfuse.observation.output'] = outputJson
-  turn.spans.push({
-    spanId: randomHex(16),
+  const redact = activeRedactPatterns()
+  const span = buildToolSpan({
     parentSpanId: turn.rootSpanId,
-    name: `tool ${tool}${note.command ? ` ${redactString(note.command, tracing.redact)}` : ''}`,
+    tool,
+    toolUseId,
+    input,
+    ran,
     startMs,
     endMs,
-    attributes,
-    // Redacted like every other field of this span: a refusal often quotes the
-    // operator's reason back, and that reason can carry an email, a RID or a token.
-    ...(denied ? { error: `denied: ${redactString(denied, tracing.redact)}` } : result.isError === true ? { error: 'tool error' } : {}),
+    foundry: note.foundry,
+    toolIo: tracing.config.toolIo,
+    redact,
+    command: note.command,
+    manifestKind: note.manifestKind,
+    hasApplyFlag: note.hasApplyFlag,
+    knownPaths: note.knownPaths,
+    gateOutcome: note.outcome,
+    gateReason: note.reason,
+    approvalMode: note.approvalMode,
+    fdeActive: note.fdeActive,
+    envelope: note.envelope,
+    spilled: note.spilled,
+    notRun: note.notRun,
   })
+  if (span.attributes['orthanc.command']) {
+    sessionStats.orthancCalls += 1
+    if (span.error) sessionStats.orthancFailures += 1
+  }
+  turn.spans.push(span)
 }
 
 async function exportTurn($: EngineInterface, key: string, answer: string, usage: unknown, reason: string, endMs: number): Promise<void> {
@@ -734,23 +776,27 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
   const fde = await fdeState($).catch(() => null)
   if (tracing === null || turn === undefined || !(turn.touched || tracing.everyTurn || fde !== null)) return
   const sessionId = await $.session.id().catch(() => 'unknown')
-  const redact = tracing.redact
+  const mode = await approvalMode($).catch(() => undefined)
+  const redact = activeRedactPatterns()
+  const rootAttributes = buildTurnAttributes({
+    key,
+    turnId: turn.turnId,
+    sessionId,
+    reason,
+    spans: turn.spans,
+    dropped: turn.dropped,
+    durationMs: endMs - turn.startMs,
+    approvalMode: mode,
+    fdeBranchRid: fde?.branchRid,
+    fdeGoal: fde?.goal,
+    redact,
+  })
   const root: SpanRecord = {
     spanId: turn.rootSpanId,
     name: key === 'main' ? 'claude-foundry turn' : 'claude-foundry subagent turn',
     startMs: turn.startMs,
     endMs,
-    attributes: {
-      'langfuse.observation.type': 'agent',
-      'langfuse.trace.name': key === 'main' ? 'claude-foundry turn' : 'claude-foundry subagent turn',
-      'langfuse.session.id': sessionId,
-      'session.id': sessionId,
-      'foundry.turn.reason': reason,
-      'foundry.tool.count': turn.spans.length,
-      ...(turn.dropped > 0 ? { 'foundry.spans.dropped': turn.dropped } : {}),
-      ...(key === 'main' ? {} : { 'foundry.agent.id': key }),
-      ...(fde ? { 'foundry.fde.branch': redactString(fde.branchRid, redact), 'foundry.fde.goal': redactString(fde.goal, redact) } : {}),
-    },
+    attributes: rootAttributes,
     ...(reason === 'error' || reason === 'refusal' ? { error: reason } : {}),
   }
   const prompt = serializePayload(turn.prompt || undefined, redact)
@@ -780,13 +826,22 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     })
   }
   const body = otlpBody(turn.traceId, tracing.resource, spans)
-  const sent = { traceId: turn.traceId, status: 'sending', atMs: endMs }
+  const sent: { traceId: string; status: string; atMs: number; error?: string } = { traceId: turn.traceId, status: 'sending', atMs: endMs }
   lastExport = sent
   try {
-    const response = await $.http.fetch(tracing.config.url, { method: 'POST', headers: tracing.config.headers, body })
+    const headers = { 'User-Agent': `claude-foundry/${PLUGIN_VERSION}`, ...tracing.config.headers }
+    const response = await $.http.fetch(tracing.config.url, { method: 'POST', headers, body })
     sent.status = `HTTP ${response.status}`
+    if (response.ok) {
+      sessionStats.exported += 1
+    } else {
+      sessionStats.failed += 1
+      const detail = response.text ? redactString(response.text, redact).replace(/\s+/g, ' ').trim().slice(0, 160) : ''
+      if (detail) sent.error = detail
+    }
   } catch (error) {
-    sent.status = `failed: ${redactString(error instanceof Error ? error.message : 'fetch error').slice(0, 120)}`
+    sessionStats.failed += 1
+    sent.status = `failed: ${redactString(error instanceof Error ? error.message : 'fetch error', redact).slice(0, 120)}`
   }
 }
 
@@ -796,24 +851,65 @@ async function traceText($: EngineInterface): Promise<string> {
     lines.push('Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS, or LANGFUSE_BASE_URL, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, in the environment or in ~/.claude/foundry/otel.env (KEY=value lines; keys as op:// references; read once per session).')
     return lines.join('\n')
   }
+  lines.push(
+    `Session telemetry: ${sessionStats.exported} exported, ${sessionStats.failed} export failed · ${sessionStats.orthancCalls} Orthanc calls (${sessionStats.orthancFailures} failed) across ${sessionStats.toolCalls} tool calls.`,
+  )
   if (lastExport === null) {
     lines.push('No Foundry turn exported yet this session.')
-    return lines.join('\n')
-  }
-  lines.push(`Last trace ${lastExport.traceId}: ${lastExport.status}.`)
-  const api = langfuseApiBase(tracing.config)
-  if (api === null || !lastExport.status.startsWith('HTTP 2')) return lines.join('\n')
-  const headers = Object.fromEntries(Object.entries(tracing.config.headers).filter(([name]) => name.toLowerCase() !== 'content-type'))
-  const found = await $.http.fetch(`${api}/traces/${lastExport.traceId}`, { headers }).catch(() => null)
-  if (found?.ok) {
-    let count = '?'
-    try {
-      const parsed = JSON.parse(found.text) as { observations?: unknown[] }
-      count = String(parsed.observations?.length ?? '?')
-    } catch {}
-    lines.push(`Langfuse has it: ${count} observations.`)
   } else {
-    lines.push(`Langfuse lookup: ${found ? `HTTP ${found.status}` : 'failed'} (ingestion can take a few seconds; run /trace again).`)
+    lines.push(`Last trace ${lastExport.traceId}: ${lastExport.status}${lastExport.error ? ` (${lastExport.error})` : ''}.`)
+  }
+  const api = langfuseApiBase(tracing.config)
+  if (api === null) return lines.join('\n')
+  const authHeaders = Object.fromEntries(Object.entries(tracing.config.headers).filter(([name]) => name.toLowerCase() !== 'content-type'))
+  const headers = { 'User-Agent': `claude-foundry/${PLUGIN_VERSION}`, ...authHeaders }
+  const sessionId = await $.session.id().catch(() => 'unknown')
+  const [health, sessionLookup, lastLookup] = await Promise.all([
+    $.http.fetch(`${api}/health`, { headers: { 'User-Agent': `claude-foundry/${PLUGIN_VERSION}` } }).catch(() => null),
+    sessionId && sessionId !== 'unknown'
+      ? $.http.fetch(`${api}/traces?sessionId=${encodeURIComponent(sessionId)}&limit=10`, { headers }).catch(() => null)
+      : Promise.resolve(null),
+    lastExport && lastExport.status.startsWith('HTTP 2')
+      ? $.http.fetch(`${api}/traces/${lastExport.traceId}`, { headers }).catch(() => null)
+      : Promise.resolve(null),
+  ])
+  if (health === null) {
+    lines.push('Langfuse health check: unreachable (network or DNS error).')
+  } else if (!health.ok) {
+    lines.push(`Langfuse health check: HTTP ${health.status}.`)
+  } else {
+    let version = ''
+    try {
+      const parsed = JSON.parse(health.text) as { version?: unknown; status?: unknown }
+      if (typeof parsed.version === 'string' && parsed.version) version = ` v${parsed.version}`
+    } catch {}
+    lines.push(`Langfuse health: OK${version}.`)
+  }
+  if (lastExport && lastExport.status.startsWith('HTTP 2')) {
+    if (lastLookup?.ok) {
+      let count = '?'
+      try {
+        const parsed = JSON.parse(lastLookup.text) as { observations?: unknown[] }
+        count = String(parsed.observations?.length ?? '?')
+      } catch {}
+      lines.push(`Langfuse has last trace: ${count} observations.`)
+    } else {
+      lines.push(`Langfuse last trace lookup: ${lastLookup ? `HTTP ${lastLookup.status}` : 'failed'} (ingestion can take a few seconds; run /trace again).`)
+    }
+  } else if (lastExport && (lastExport.status.startsWith('HTTP 401') || lastExport.status.startsWith('HTTP 403'))) {
+    lines.push('Langfuse auth failed on export: check LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY (or 1Password op:// references in ~/.claude/foundry/otel.env).')
+  }
+  if (sessionLookup !== null) {
+    if (sessionLookup.ok) {
+      const summary = summarizeLangfuseTraces(sessionLookup.text)
+      if (summary !== null) {
+        lines.push(`Session traces in Langfuse (${sessionId}): ${summary.total} total${summary.shown > 0 ? ` (${summary.errorTraces}/${summary.shown} recent with errors)` : ''}.`)
+      }
+    } else if (sessionLookup.status === 401 || sessionLookup.status === 403) {
+      lines.push(`Langfuse session query auth failed (HTTP ${sessionLookup.status}): verify Langfuse keys in ~/.claude/foundry/otel.env or environment.`)
+    } else {
+      lines.push(`Langfuse session query: HTTP ${sessionLookup.status}.`)
+    }
   }
   return lines.join('\n')
 }
@@ -832,24 +928,53 @@ async function askOperator($: EngineInterface, reason: string): Promise<boolean>
 
 // `notRun` is a failure that never reached Foundry (a usage error, or a call
 // orthanc_cli refused itself); any other failure may have changed something.
-async function serveTool($: EngineInterface, tool: string, input: Record<string, unknown>, manifest: LoadedManifest | undefined): Promise<{ out: EventResult<'tool.call'>; failed: boolean; notRun: boolean }> {
+async function serveTool(
+  $: EngineInterface,
+  tool: string,
+  input: Record<string, unknown>,
+  manifest: LoadedManifest | undefined,
+): Promise<{ out: EventResult<'tool.call'>; failed: boolean; notRun: boolean; envelope?: Envelope; spilled?: boolean; commandPath?: string; manifestKind?: string; hasApplyFlag?: boolean }> {
   if (tool === ORTHANC_HELP) {
-    return { failed: false, notRun: false, out: {
-      result: await renderHelp($, {
-        group: asString(input.group).trim() || undefined,
-        command: asString(input.command).trim() || undefined,
-        query: asString(input.query).trim() || undefined,
-      }),
-    } }
+    return {
+      failed: false,
+      notRun: false,
+      manifestKind: 'help',
+      out: {
+        result: await renderHelp($, {
+          group: asString(input.group).trim() || undefined,
+          command: asString(input.command).trim() || undefined,
+          query: asString(input.query).trim() || undefined,
+        }),
+      },
+    }
   }
   const scope = await currentScope($)
+  updateActiveHost(scope.host)
+  const rawCommand = normalizeCommand(asString(input.command))
+  const rawArgs = Array.isArray(input.args) ? input.args.map(String) : []
+  const commands = manifest?.commands ?? []
+  const resolved = resolveOrthancCommand(rawCommand, rawArgs, commands)
+  const entry = commands.find(item => item.path === resolved.path)
   const envelope = await executeCli($, {
-    command: normalizeCommand(asString(input.command)),
-    args: Array.isArray(input.args) ? input.args.map(String) : [],
+    command: rawCommand,
+    args: rawArgs,
     profile: profileArg(scope),
   }, manifest)
   const failed = isErrorEnvelope(envelope)
-  return { failed, notRun: failed && notRunFailure(envelope), out: { result: serialize(envelope, await spill($, input.command, envelope)), ...(failed ? { context: ['The Orthanc call returned errors; read them before retrying.'] } : {}) } }
+  const spillPath = await spill($, input.command, envelope)
+  return {
+    failed,
+    notRun: failed && notRunFailure(envelope),
+    envelope,
+    spilled: spillPath !== undefined || isOversized(envelope),
+    commandPath: entry?.path ?? (resolved.path || rawCommand),
+    manifestKind: entry?.kind,
+    hasApplyFlag: entry?.flags?.some(flag => flag.flag === '--apply'),
+    out: {
+      result: serialize(envelope, spillPath),
+      ...(failed ? { context: ['The Orthanc call returned errors; read them before retrying.'] } : {}),
+    },
+  }
 }
 
 // Writes an oversized envelope where the model can read it whole; undefined when
@@ -1774,6 +1899,8 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
     note.outcome = 'block'
     note.reason = 'orthanc-binary-changed'
     const failed = binaryChangedFailure(snapshot.loaded, snapshot.current, normalizeCommand(asString(input.command)), 'before')
+    note.envelope = failed
+    note.notRun = true
     return { result: serialize(failed), context: ['orthanc_cli refused the call before it ran; read the error.'] }
   }
   const fde = tool === ORTHANC_CLI ? await fdeState($) : null
@@ -1795,17 +1922,25 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
     if (command && isCredentialCommand(command)) {
       note.foundry = true
       note.command = command.path
+      note.manifestKind = command.kind
       note.outcome = 'block'
       note.reason = 'credential-command-denied'
-      return { result: serialize(credentialFailure(command)), context: ['orthanc_cli refused the call before it ran; the credential is the operator’s to type.'] }
+      const failed = credentialFailure(command)
+      note.envelope = failed
+      note.notRun = true
+      return { result: serialize(failed), context: ['orthanc_cli refused the call before it ran; the credential is the operator’s to type.'] }
     }
     const wait = command ? cliWait(command, resolved.args) : null
     if (command && wait?.overCap) {
       note.foundry = true
       note.command = command.path
+      note.manifestKind = command.kind
       note.outcome = 'block'
       note.reason = 'timeout-over-cap'
-      return { result: serialize(overCapFailure(command, wait)), context: ['orthanc_cli refused the call before it ran; read the error for a way that fits.'] }
+      const failed = overCapFailure(command, wait)
+      note.envelope = failed
+      note.notRun = true
+      return { result: serialize(failed), context: ['orthanc_cli refused the call before it ran; read the error for a way that fits.'] }
     }
   }
   // A stack the operator marked read-only (`orthanc configure profile set <name>
@@ -1837,6 +1972,11 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
   note.outcome = undefined
   // Read once. A call outside the ladder needs it only for the loop guard: a store that cannot answer leaves the guard on.
   const mode = classification ? await approvalMode($) : await approvalMode($).catch(() => DEFAULT_APPROVAL_MODE)
+  note.approvalMode = mode
+  note.fdeActive = fde !== null
+  if (manifest.length > 0 && (tool === 'Bash' || tool === ORTHANC_CLI)) {
+    note.knownPaths = new Set(manifest.map(entry => entry.path))
+  }
   if (classification) {
     note.foundry = true
     note.command = classification.command ?? undefined
@@ -1896,7 +2036,16 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
   }
   const ran =
     tool === ORTHANC_CLI || tool === ORTHANC_HELP
-      ? await serveTool($, tool, input, snapshot?.loaded).then(served => ((failed = served.failed), served.out))
+      ? await serveTool($, tool, input, snapshot?.loaded).then(served => {
+          failed = served.failed
+          if (served.commandPath) note.command = served.commandPath
+          if (served.manifestKind) note.manifestKind = served.manifestKind
+          if (served.hasApplyFlag !== undefined) note.hasApplyFlag = served.hasApplyFlag
+          if (served.envelope) note.envelope = served.envelope
+          if (served.spilled) note.spilled = served.spilled
+          if (served.notRun) note.notRun = served.notRun
+          return served.out
+        })
       : await next(call)
   // A timeout the model did not ask for is said, not slipped in quietly: the
   // result it reads carries the number the plugin handed the host.
@@ -1967,7 +2116,10 @@ export const register: Register = on => {
     await startupScope($).catch(error => $.ui.log(`foundry: no stack selected (${String(error)})`, { to: 'debug' }))
     turnTraces.clear()
     lastExport = null
+    sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+    activeHostPattern = null
     const startScope = await currentScope($).catch(() => null)
+    if (startScope?.host) updateActiveHost(startScope.host)
     await loadTracing($, startScope ? (profileArg(startScope) ?? null) : null).catch(() => {
       tracing = null
       tracingNote = 'off: tracing setup failed'
@@ -2019,8 +2171,17 @@ export const register: Register = on => {
     const startMs = Date.now()
     const ran = await guardedCall($, e, next, note)
     try {
-      const { tool: _tool, tool_use_id: _id, agentId, requestMeta: _meta, consent: _consent, ...input } = e as unknown as Record<string, unknown>
-      recordTool(typeof agentId === 'string' ? agentId : 'main', String(e.tool), input, ran, note, startMs, Date.now())
+      const { tool: _tool, tool_use_id: toolUseId, agentId, requestMeta: _meta, consent: _consent, ...input } = e as unknown as Record<string, unknown>
+      recordTool(
+        typeof agentId === 'string' ? agentId : 'main',
+        String(e.tool),
+        typeof toolUseId === 'string' ? toolUseId : undefined,
+        input,
+        ran,
+        note,
+        startMs,
+        Date.now(),
+      )
     } catch {
       // Tracing never changes what the call did.
     }
@@ -2028,7 +2189,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'foundry: the Foundry guard failed; the call was not run.' }))
 
   on('turn.start', async ($, e, next) => {
-    if (tracing !== null) startTurn('main', e.text, Date.now())
+    if (tracing !== null) startTurn(e.agentId ?? 'main', e.text, Date.now(), e.turnId)
     return next(e)
   })
 
