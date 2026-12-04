@@ -459,6 +459,16 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute auth get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute auth set"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "mutation",
       "path": "compute configure"
     },
@@ -481,6 +491,16 @@
       "auth": "bearer-token",
       "kind": "mutation",
       "path": "compute execute"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute functions import"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute functions list"
     },
     {
       "auth": "bearer-token",
@@ -1050,6 +1070,21 @@
       "auth": "bearer-token",
       "kind": "read-only",
       "path": "dev-console convert-osdk-react"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp disable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp enable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console mcp get"
     },
     {
       "auth": "bearer-token",
@@ -3109,7 +3144,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.13",
-  "orthanc_tag": "v0.7.13",
+  "min_orthanc": "0.7.17",
+  "orthanc_tag": "v0.7.17",
   "snapshot_version": 1
 }

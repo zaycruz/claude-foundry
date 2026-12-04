@@ -451,7 +451,9 @@ node scripts/orthanc-tie.mjs check
 ```
 
 `orthanc-tie.mjs check` fails when plugin.json, marketplace.json,
-`hooks/orthanc-tie.ts` and the manifest snapshot disagree (a hooks module cannot
+`hooks/orthanc-tie.ts`, the manifest snapshot, the release job's snapshot
+(`hooks/orthanc-snapshot.json`) or the local-surface pin
+(`hooks/orthanc-local-surface.ts`) disagree (a hooks module cannot
 read plugin.json, so `orthanc-tie.ts` mirrors it). `validate` warns that
 `min_orthanc` and `orthanc_checked` are unknown fields; Claude Code ignores them.
 

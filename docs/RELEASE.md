@@ -17,7 +17,9 @@ plugin. Orthanc never merges or tags here.
 | `hooks/orthanc-manifest.snapshot.ts` | `orthanc_version`, `commands` | the trimmed `orthanc agent-manifest` of `orthanc_checked`, the one the hooks tests read |
 | `hooks/orthanc-snapshot.json` | `orthanc_tag`, `min_orthanc`, `commands` | the release job's snapshot (orthanc-source `scripts/release/plugin_release.py`). Its `min_orthanc` is the tag the file follows, always `orthanc_tag` without the `v`; the orthanc release gate reads it. It is not the plugin's `min_orthanc`, which is the oldest orthanc the hooks support. Tests cannot import JSON, so the hooks do not read this file. `check` fails unless `orthanc_tag` is `v<orthanc_checked>`, its `min_orthanc` equals its tag and is not older than the plugin's, and its markers match the `.ts` snapshot entry for entry (T8, T10). |
 
-`node scripts/orthanc-tie.mjs refresh` writes all of them. It writes
+`node scripts/orthanc-tie.mjs refresh` writes all of them, and the local-surface
+module they are read into (`hooks/orthanc-local-surface.ts`, the `LOCAL_COMMANDS`
+the self-update tests pin — T11). It writes
 `hooks/orthanc-snapshot.json` in the release job's format, byte for byte. When
 that file already holds the job's snapshot of the same tag, `refresh` leaves it
 as it is and refuses (exit 2, nothing written) a manifest that does not match it
