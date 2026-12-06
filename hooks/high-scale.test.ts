@@ -14,7 +14,8 @@
 //  HS1 A branchless `streams stream publish-binary` runs in some mode — the
 //      bug. It must be refused in all four, like its siblings.
 //  HS2 On it, `--branch main`, `master`, `HEAD` or `refs/heads/main` runs in
-//      yolo. The branch rule refuses main in every mode.
+//      yolo with no ask. A write naming main asks in every mode, yolo included,
+//      and runs only when approved (Y4).
 //  HS3 With a work branch it is still refused, or the rule passes while the
 //      call is not marked branch-scoped (so a branchless retry is not caught
 //      elsewhere either).
@@ -48,11 +49,14 @@ const MANIFEST: ManifestCommand[] = [
 const blockedEverywhere = (classification: ReturnType<typeof classifyCall>) =>
   MODES.every(mode => ladderDecision(mode, classification!, approve).outcome === 'block')
 
-test('HS1 HS2 HS4: a branchless or main-named publish-binary is refused in every mode; two branches are too', async () => {
+test('HS1 HS2 HS4: a branchless or two-branch publish-binary is refused in every mode; naming main asks in every mode', async () => {
   const cli = (command: string, args: string[]) => classifyCall(CLI, { command, args }, MANIFEST, null)
   expect(blockedEverywhere(cli('streams stream publish-binary', [STREAM]))).toBe(true)
   for (const branch of ['main', 'master', 'HEAD', 'refs/heads/main']) {
-    expect(blockedEverywhere(cli('streams stream publish-binary', [STREAM, '--branch', branch]))).toBe(true)
+    const named = cli('streams stream publish-binary', [STREAM, '--branch', branch])
+    for (const mode of MODES) {
+      expect({ branch, mode, outcome: ladderDecision(mode, named!, approve).outcome }).toEqual({ branch, mode, outcome: 'ask' })
+    }
   }
   expect(blockedEverywhere(cli('streams stream publish-binary', [STREAM, '--branch', 'agent-a', '-b', 'agent-b']))).toBe(true)
 })
