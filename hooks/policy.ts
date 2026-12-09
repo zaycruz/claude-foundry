@@ -77,6 +77,9 @@ const BRANCH_REQUIRED_PATHS = new Set([
   'streams stream create',
   'streams stream publish',
   'streams stream publish-batch',
+  // The binary-record publish orthanc v0.7.21 added: it writes a stream's
+  // records like publish-batch, so the same work-branch rule applies.
+  'streams stream publish-binary',
   'streams stream reset',
   'orchestration builds create',
   'cp',
@@ -96,6 +99,13 @@ const BRANCH_REQUIRED_PATHS = new Set([
   'pipeline edit',
   'pipeline publish',
   'pipeline deploy',
+  // Compute function writes whose --branch defaults to master: a branchless
+  // --apply imports or refreshes functions on the default branch. orthanc
+  // v0.7.18 added import; v0.7.20 added refresh (both `--branch` optional,
+  // default master). Like dataset create-from-csv above, a call that names no
+  // branch would write master.
+  'compute functions import',
+  'compute functions refresh',
 ])
 export const requiresBranch = (path: string) => BRANCH_REQUIRED_PATHS.has(path)
 // Ontology writes Orthanc cannot branch: they change live data on main.
