@@ -5,7 +5,7 @@ description: Architect a Palantir Foundry solution from an approved discovery ha
 
 # Foundry outcome-backward architecture
 
-Invoke `palantir-foundry-tools`. Use the Palantir MCP to validate selected capabilities against current official documentation.
+Invoke `palantir-foundry-tools`. Use the Palantir MCP to check a selected capability against current official documentation only when you are unsure of it.
 
 ## Vocabulary
 

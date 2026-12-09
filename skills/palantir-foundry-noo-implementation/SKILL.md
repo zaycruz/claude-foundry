@@ -32,7 +32,7 @@ Use Workshop, Automate, AIP Logic, or Notepad outside SuperRepo only when curren
 
 ## Workflow
 
-1. **Ground.** Load current official documentation for SuperRepo, OSDK, TypeScript v2 Functions, Developer Console application types, authorization, restrictions, hosting, preview, and Marketplace installation. Search existing applications, Functions, Ontology entities, Automations, and Workshop resources. Inspect installed API names, types, restrictions, and dependencies. Use `orthanc dependency` before each supported mutation. Finish this stage when the evidence identifies the supported command surface. The evidence must also identify existing resources.
+1. **Ground.** Where you are unsure of SuperRepo, OSDK, TypeScript v2 Functions, Developer Console application types, authorization, restrictions, hosting, preview, or Marketplace installation, read the current official documentation for it. Search existing applications, Functions, Ontology entities, Automations, and Workshop resources. Inspect installed API names, types, restrictions, and dependencies. Use `orthanc dependency` before each supported mutation. Finish this stage when the evidence identifies the supported command surface. The evidence must also identify existing resources.
 
 2. **Select.** Choose the client-facing branch for a frontend that uses OSDK and Functions. Choose the backend-only branch only for a service or daemon without a user-facing client. Record the application type, runtime, hosting, authorization, and rejected branch. Finish when one boundary is unambiguous.
 

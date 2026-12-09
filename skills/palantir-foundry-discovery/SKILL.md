@@ -50,7 +50,7 @@ Challenge unsupported assumptions and premature component choices.
 
 6. Validate Foundry feasibility.
    Derive capability candidates from committed use cases before checking named platform capabilities.
-   Verify each material candidate with current MCP documentation.
+   Check a material candidate against current MCP documentation only when you are unsure of it.
    Record preliminary components as hypotheses rather than architecture decisions.
    Record expected SOO, Ontology seam, and NOO scope when applicable.
    Use Solution Designer, Marketplace, SuperRepo, Developer Console, AIP Logic, Automate, Workshop, and Notepad only as a coverage check.
