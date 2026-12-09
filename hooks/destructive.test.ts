@@ -2,8 +2,8 @@
 //
 // hooks/policy.ts read a single word: a mutation was destructive when the last
 // word of its command path was `delete`. Measured on the released orthanc
-// 0.7.11 agent-manifest the pin ties to (541 commands, 260 of them mutation or
-// local), 26 of those writes name an erasure in another word. 15 asked nobody
+// 0.7.11 agent-manifest (541 commands, 260 of them mutation or
+// local; the pin now ties to 0.7.17), 26 of those writes name an erasure in another word. 15 asked nobody
 // outside yolo — `marketplace installation uninstall` ("the plan previews what
 // is deleted"), `streams stream reset` ("Clear all records from the stream on a
 // branch"), `dataset transactions abort` ("discard its changes"), `devops draft
