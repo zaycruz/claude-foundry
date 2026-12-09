@@ -1,0 +1,1 @@
+{ "name": "guardprobe", "version": "0.0.1", "description": "RAA-583 measurement probe: runs $.model.complete with the foundry guard's settings", "license": "MIT" }
