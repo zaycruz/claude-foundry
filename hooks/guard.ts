@@ -16,7 +16,22 @@ export type GuardSettings = {
   schema?: Record<string, unknown>
 }
 
-export const GUARD_SETTINGS: GuardSettings = { maxTokens: 200, timeoutMs: 15_000 }
+/** The verdict as structured output: the host returns JSON that parses, whatever the reason sentence quotes. */
+export const GUARD_VERDICT_SCHEMA = {
+  type: 'object',
+  properties: { action: { type: 'string', enum: ['approve', 'ask', 'deny'] }, reason: { type: 'string' } },
+  required: ['action', 'reason'],
+  additionalProperties: false,
+}
+
+/**
+ * RAA-583. Measured live (scripts/measure-guard/results, 130 calls per row): with max_tokens 200 the
+ * host answered every call, but 2% of replies were not valid JSON (the reason sentence quotes a word
+ * such as "main" from a RID), and each of those fell to ask. Structured output parsed 130/130 and
+ * 130/130 at 200 and 512 tokens; 512 leaves room for a long reason, and thinking is off so none of it
+ * is spent before the verdict.
+ */
+export const GUARD_SETTINGS: GuardSettings = { maxTokens: 512, timeoutMs: 15_000, thinking: false, schema: GUARD_VERDICT_SCHEMA }
 
 export const GUARD_PROMPT_LIMIT = 8000
 
@@ -150,7 +165,7 @@ export function guardStatsLine(stats: GuardStats): string {
   if (l.blockedStuck + l.blockedCap + l.repeatsAllowed + l.pollRepeatsAllowed > 0) {
     parts.push(
       `Loop guard: ${l.blockedStuck} blocked (same result), ${l.blockedCap} blocked (repeat cap), ` +
-        `${l.repeatsAllowed} repeats allowed (result changed), ${l.pollRepeatsAllowed} poll repeats allowed.`,
+        `${l.repeatsAllowed} repeats allowed past the old limit of two (${l.pollRepeatsAllowed} of them polls).`,
     )
   }
   return parts.join('\n')

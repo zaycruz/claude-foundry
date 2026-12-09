@@ -105,7 +105,12 @@ import {
   isCredentialCommand,
   ladderDecision,
   replacesBinary,
+  isPollCommand,
+  loopIdentity,
+  type LoopState,
+  loopRecord,
   loopStep,
+  resultDigest,
   modeGuidance,
   ORTHANC_CLI,
   ORTHANC_HELP,
@@ -157,7 +162,7 @@ const VISIBLE_ROWS = 12
 const TREE_ROWS = 8
 const ROOT_CONCURRENCY = 6
 
-let loop: { identity: string; streak: number } | null = null
+let loop: LoopState | null = null
 const manifestCache = new ManifestCache()
 // --help text of the binary whose identity is helpKey; cleared when it changes.
 const helpCache = new Map<string, string>()
@@ -2045,12 +2050,23 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
   }
 
   // The loop guard is off in yolo.
+  let loopId: string | null = null
   if (mode !== 'yolo') {
-    const looped = loopStep(loop, tool, input)
+    const poll = await isPollCall(tool, input, manifest)
+    const looped = loopStep(loop, tool, input, poll)
     loop = looped.next
+    loopId = loopIdentity(tool, input)
     if (looped.reason) {
+      if (looped.kind === 'cap') guardStats.loop.blockedCap += 1
+      else guardStats.loop.blockedStuck += 1
       note.outcome = 'block'
+      note.reason = looped.kind === 'cap' ? 'loop-guard-cap' : 'loop-guard-stuck'
       return { deny: looped.reason }
+    }
+    // A third identical call used to be refused whatever came back; it runs now only because the result moved or the call is a poll.
+    if (looped.next.streak > 2) {
+      guardStats.loop.repeatsAllowed += 1
+      if (poll) guardStats.loop.pollRepeatsAllowed += 1
     }
   }
 
@@ -2113,9 +2129,22 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
     const rid = /ri\.branch\.[^"\s,}]+/.exec(text)?.[0]
     if (text !== '' && !text.includes('"errors": [\n')) await $.state.set(BRANCH, rid ?? classification.proposedName ?? null)
   }
+  if (loopId !== null) loop = loopRecord(loop, loopId, resultDigest(out))
   return out
 }
 
+// Whether a call is a poll: an Orthanc read-only status, wait or log command, alone or as every Orthanc call in a Bash line.
+async function isPollCall(tool: string, input: Record<string, unknown>, manifest: readonly ManifestCommand[]): Promise<boolean> {
+  if (tool === ORTHANC_CLI) {
+    const resolved = resolveOrthancCommand(normalizeCommand(asString(input.command)), Array.isArray(input.args) ? input.args.map(String) : [], manifest)
+    return isPollCommand(manifest.find(entry => entry.path === resolved.path))
+  }
+  if (tool === 'Bash' && typeof input.command === 'string') {
+    const calls = shellOrthancCalls(input.command, manifest)
+    return calls.length > 0 && calls.every(call => isPollCommand(call.command))
+  }
+  return false
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
