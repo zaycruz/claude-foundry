@@ -23,7 +23,7 @@ Create a separate Transform project and Code Repository. Import only approved cl
 
 ## Implementation
 
-1. **Ground the change.** Load current official documentation for the applicable Foundry features. Search for existing resources, schedules, Checks, lineage, and dependencies. Inspect source schemas and statistics. Select a development branch, proposal, or isolated target before mutation. Follow the tool skill for dependency-impact analysis. Follow the tool skill for Orthanc gaps.
+1. **Ground the change.** Read current official documentation for an applicable Foundry feature only when you are unsure of it. Search for existing resources, schedules, Checks, lineage, and dependencies. Inspect source schemas and statistics. Select a development branch, proposal, or isolated target before mutation. Follow the tool skill for dependency-impact analysis. Follow the tool skill for Orthanc gaps.
 
 2. **Land each source.** Create or select its Foundry-native connection. Record batch or streaming mode. For batch mode, record snapshot or incremental sync. Capture cadence, changes and deletes, late corrections, cursor or checkpoint, replay, and transaction behavior. Land source-faithful data in `/raw`. Preserve source identifiers and ingestion metadata. Verify the first transaction and schema.
 
