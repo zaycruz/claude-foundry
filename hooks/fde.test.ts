@@ -69,9 +69,9 @@ import {
 } from './fde'
 import { classifyCall, ladderDecision, type ManifestCommand, validateBranchName } from './policy'
 
-const ONT = 'ri.ontology.main.ontology.d7f220ad-631f-459f-af20-963abc8e55ad'
+const ONT = 'ri.ontology.main.ontology.00000000-0000-4000-8000-000000000001'
 const OTHER_ONT = 'ri.ontology.main.ontology.11111111-2222-3333-4444-555555555555'
-const RID = 'ri.branch..branch.ac6a404b-c26f-4f4a-bc37-1a581b312599'
+const RID = 'ri.branch..branch.00000000-0000-4000-8000-000000000002'
 const OTHER = 'ri.branch..branch.0f6c2a1e-1b2c-4d5e-8f90-a1b2c3d4e5f6'
 const PROPOSAL = 'ri.branch..proposal.0f6c2a1e-1b2c-4d5e-8f90-a1b2c3d4e5f7'
 const NOW = new Date('2026-10-12T11:07:23Z')
