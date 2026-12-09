@@ -77,6 +77,10 @@ const BRANCH_REQUIRED_PATHS = new Set([
   'streams stream create',
   'streams stream publish',
   'streams stream publish-batch',
+  // The binary-record publish orthanc main added after the v0.7.19 pin (the
+  // streams v2 group): it writes a stream's records like publish-batch, so the
+  // same work-branch rule applies from the first orthanc that ships it.
+  'streams stream publish-binary',
   'streams stream reset',
   'orchestration builds create',
   'cp',
