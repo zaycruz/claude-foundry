@@ -33,11 +33,11 @@ of 13 cases (130 calls per row):
 * "agree w/ labels" is agreement with the verdict the author wrote for each case in `cases.ts`, a
   reading of the guard prompt and not ground truth. The cases are synthetic; the sample is small
   (13 cases) and the rows are 130 calls each, so a 1-2% difference is a few calls.
-* No call in 1,170 (all rows, plus the diagnostic run) came back unanswered, so the cap exhaustion
+* No call in 1,300 (all rows, plus the diagnostic run) came back unanswered, so the cap exhaustion
   the audit suspected (`empty-reply`) was **not reproduced** on this host. Output tokens reached 379
   against a cap of 200 and the calls were still answered, so the host does not enforce the number the
   way the audit assumed.
-* What did fail: 2% of replies at `V0` (and 1-4 of 130 in every non-schema row, 17 of 910 together) were
+* What did fail: 2% of replies at `V0` (and 1-4 of 130 in every non-schema row, 17 of 780 together) were
   not valid JSON and so fell to ask. `diag-V0.jsonl` (full reply text kept) shows why: the reason
   sentence quotes a word of the input, e.g. `the "main" in the repository RID`, with the quotes
   unescaped. Raising the cap or turning thinking off or effort down did not remove it (`V3`-`V5`).
