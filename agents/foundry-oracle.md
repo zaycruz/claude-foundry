@@ -19,9 +19,6 @@ First reconstruct the inherited decisions, constraints, and open questions from 
 - **Evidence drift:** accepting command success instead of readback; invented APIs, RIDs, or object types.
 - **Hygiene drift:** secrets in artifacts or traces; writes to the main pi home.
 
-## Coordination
-
-
 ## Response format
 
 - **Baseline:** inherited decisions and constraints that bind this question.
