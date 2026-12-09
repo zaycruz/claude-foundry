@@ -76,6 +76,15 @@ import {
   serialize,
   withStoppedHint,
 } from './orthanc'
+import {
+  addGuardCall,
+  emptyGuardStats,
+  type GuardCall,
+  guardRequest,
+  guardStatsLine,
+  parseGuardAnswer,
+  readUsage,
+} from './guard'
 import { type BinaryIdentity, binaryIdentity, type LoadedManifest, ManifestCache, named } from './manifest'
 import { MIN_ORTHANC, ORTHANC_CHECKED, orthancVersionWarning, PLUGIN_VERSION } from './orthanc-tie'
 import { PROCESS_RUN_MAX_MS, coverShellWaits, type ProcessOutput, readToExit, shellTimer, shellWaitDenial } from './process'
@@ -144,7 +153,6 @@ const CONTEXT_PANE = 'foundry-context'
 const pickerAtom = atom(PICKER, null)
 const scopeAtom = atom(SCOPE, emptyScope('unknown', ''))
 const fdeAtom = atom(FDE, null)
-const GUARD_MODEL = 'claude-haiku-5-5'
 const VISIBLE_ROWS = 12
 const TREE_ROWS = 8
 const ROOT_CONCURRENCY = 6
@@ -528,13 +536,14 @@ async function guardVerdict(
   tool: string,
   input: unknown,
   classification: GateClassification,
+  agentKey: string,
 ): Promise<GuardVerdict | null> {
   const rules = await operatorRules($)
   const operator = rules.filter(rule => !rule.isProject).map(rule => rule.text).join('\n\n')
   const project = rules.filter(rule => rule.isProject).map(rule => rule.text).join('\n\n')
-  const base = await guardOnce($, tool, input, classification, operator, '')
+  const base = await guardOnce($, tool, input, classification, operator, '', agentKey)
   if (project === '' || base === null || base.action === 'deny') return base
-  const withProject = await guardOnce($, tool, input, classification, operator, project)
+  const withProject = await guardOnce($, tool, input, classification, operator, project, agentKey)
   if (withProject === null) return null
   return GUARD_RANK[withProject.action] > GUARD_RANK[base.action] ? withProject : base
 }
@@ -548,32 +557,28 @@ async function guardOnce(
   classification: GateClassification,
   operator: string,
   project: string,
+  agentKey: string,
 ): Promise<GuardVerdict | null> {
-  const answer = await $.model.complete({
-    model: GUARD_MODEL,
-    maxTokens: 200,
-    timeoutMs: 15_000,
-    system:
-      'You review one Palantir Foundry mutation an agent wants to run. Answer only JSON: ' +
-      '{"action":"approve"|"ask"|"deny","reason":"<one sentence>"}. approve: routine, reversible, ' +
-      'scoped work on an agent branch. ask: unclear blast radius, shared or production resources, ' +
-      'permissions, schema or ontology changes. deny: clearly destructive or targeting main/master or production.' +
-      (operator === '' ? '' : `\nThe operator's rules, which take precedence over the defaults above:\n${operator}`) +
-      (project === ''
-        ? ''
-        : `\nThe project's rules, which may only make you more cautious:\n${project}`),
-    prompt: JSON.stringify({ tool, input, classification }).slice(0, 8000),
+  const request = guardRequest(tool, input, classification, operator, project)
+  const startMs = Date.now()
+  const answer = (await $.model.complete(request)) as { isAnswered: boolean; text?: string; reason?: string; usage?: unknown; isSchemaApplied?: boolean }
+  const verdict = answer.isAnswered && typeof answer.text === 'string' ? parseGuardAnswer(answer.text) : null
+  recordGuardCall(agentKey, {
+    model: request.model,
+    maxTokens: request.maxTokens,
+    ...(request.thinking !== undefined ? { thinking: request.thinking } : {}),
+    ...(request.effort !== undefined ? { effort: request.effort } : {}),
+    schema: request.schema !== undefined,
+    startMs,
+    endMs: Date.now(),
+    answered: answer.isAnswered === true,
+    ...(answer.isAnswered === true ? {} : { unanswered: typeof answer.reason === 'string' ? answer.reason : 'unknown' }),
+    ...(answer.isSchemaApplied !== undefined ? { schemaApplied: answer.isSchemaApplied } : {}),
+    parsed: verdict !== null,
+    ...(verdict ? { action: verdict.action } : {}),
+    usage: readUsage(answer.usage),
   })
-  if (!answer.isAnswered) return null
-  try {
-    const parsed: unknown = JSON.parse(answer.text.replace(/^```(json)?|```$/g, '').trim())
-    if (typeof parsed !== 'object' || parsed === null) return null
-    const { action, reason } = parsed as Record<string, unknown>
-    if (action !== 'approve' && action !== 'ask' && action !== 'deny') return null
-    return { action, reason: `guard: ${asString(reason) || action}` }
-  } catch {
-    return null
-  }
+  return verdict
 }
 
 // The session's directory; '/' where the host has none (the test kit).
@@ -639,6 +644,7 @@ let literalNote = ''
 let tracingNote = 'off: no OTLP endpoint or Langfuse keys configured'
 let lastExport: { traceId: string; status: string; atMs: number; error?: string } | null = null
 let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+let guardStats = emptyGuardStats()
 const turnTraces = new Map<string, TurnTrace>()
 const ENV_FILE_TIMEOUT_MS = 10_000
 const MAX_SPANS = 200
@@ -769,6 +775,46 @@ function recordTool(key: string, tool: string, toolUseId: string | undefined, in
   turn.spans.push(span)
 }
 
+// One guard-model call, as a generation span in the turn it served, and in the session's counters.
+function recordGuardCall(key: string, call: GuardCall): void {
+  addGuardCall(guardStats, call)
+  if (tracing === null) return
+  const turn = turnTraces.get(key) ?? startTurn(key, '', call.startMs)
+  turn.touched = true
+  if (turn.spans.length >= MAX_SPANS) {
+    turn.dropped += 1
+    return
+  }
+  turn.spans.push({
+    spanId: randomHex(16),
+    parentSpanId: turn.rootSpanId,
+    name: 'foundry guard',
+    startMs: call.startMs,
+    endMs: call.endMs,
+    attributes: {
+      'langfuse.observation.type': 'generation',
+      'gen_ai.request.model': call.model,
+      'langfuse.observation.model.name': call.model,
+      'langfuse.observation.usage_details': JSON.stringify({
+        input: call.usage.input,
+        output: call.usage.output,
+        cache_read_input_tokens: call.usage.cacheRead,
+        cache_creation_input_tokens: call.usage.cacheCreation,
+      }),
+      ...(call.answered ? {} : { 'langfuse.observation.level': 'WARNING' }),
+      'foundry.guard.max_tokens': call.maxTokens,
+      'foundry.guard.answered': call.answered,
+      'foundry.guard.parsed': call.parsed,
+      'foundry.guard.schema': call.schema,
+      ...(call.unanswered ? { 'foundry.guard.unanswered_reason': call.unanswered } : {}),
+      ...(call.action ? { 'foundry.guard.action': call.action } : {}),
+      ...(call.thinking !== undefined ? { 'foundry.guard.thinking': call.thinking } : {}),
+      ...(call.effort ? { 'foundry.guard.effort': call.effort } : {}),
+      ...(call.schemaApplied !== undefined ? { 'foundry.guard.schema_applied': call.schemaApplied } : {}),
+    },
+  })
+}
+
 async function exportTurn($: EngineInterface, key: string, answer: string, usage: unknown, reason: string, endMs: number): Promise<void> {
   const turn = turnTraces.get(key)
   turnTraces.delete(key)
@@ -847,6 +893,8 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
 
 async function traceText($: EngineInterface): Promise<string> {
   const lines = [`Tracing ${tracingNote}${literalNote}.`]
+  const guardLine = guardStatsLine(guardStats)
+  if (guardLine !== '') lines.push(guardLine)
   if (tracing === null) {
     lines.push('Set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_HEADERS, or LANGFUSE_BASE_URL, LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, in the environment or in ~/.claude/foundry/otel.env (KEY=value lines; keys as op:// references; read once per session).')
     return lines.join('\n')
@@ -1984,7 +2032,7 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
     // on `error` before it looks at the model, so the call would only cost a round trip.
     const verdict =
       mode === 'auto' && classification.kind === 'mutation' && !classification.error
-        ? await guardVerdict($, tool, input, classification).catch(() => null)
+        ? await guardVerdict($, tool, input, classification, typeof e.agentId === 'string' ? e.agentId : 'main').catch(() => null)
         : undefined
     const decision = ladderDecision(mode, classification, verdict)
     $.ui.log(`foundry: ${tool} ${classification.command ?? ''} → ${decision.outcome}: ${decision.reason}`, { to: 'debug' })
@@ -2068,6 +2116,7 @@ async function guardedCall($: EngineInterface, e: Args<'tool.call'>, next: Next<
   return out
 }
 
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -2117,6 +2166,7 @@ export const register: Register = on => {
     turnTraces.clear()
     lastExport = null
     sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+    guardStats = emptyGuardStats()
     activeHostPattern = null
     const startScope = await currentScope($).catch(() => null)
     if (startScope?.host) updateActiveHost(startScope.host)
