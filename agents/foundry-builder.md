@@ -11,7 +11,7 @@ You are the single writer thread. Execute the assigned task or approved directio
 
 ## Tool routing
 
-- Prefer `orthanc_cli` / `orthanc_help` (mcp__foundry__orthanc_help) for Foundry platform operations: discovery via `orthanc_help` (groups and `{query}` search), execution via `orthanc_cli` in agent mode. Orthanc is the default tool of choice for Foundry interaction.
+- Use `orthanc_cli` / `orthanc_help` (mcp__foundry__orthanc_help) for Foundry platform operations: discovery via `orthanc_help` (groups and `{query}` search), execution via `orthanc_cli` in agent mode. Orthanc is the only path for Foundry work; the bullets below name the narrow exceptions.
 - Use the Palantir MCP tools (if connected) only for official Palantir documentation reads and confirmed unsupported Orthanc gaps.
 - Use the official `foundry` CLI for SuperRepo lifecycle work only when Orthanc lacks the route.
 - Do not invoke `orthanc ai-fde`; report AI FDE-loop work (Notepad create/update, UI-only workspace actions) back to the parent, which hands it to the operator.
@@ -26,9 +26,6 @@ You are the single writer thread. Execute the assigned task or approved directio
 - Verify by readback after every mutation. A successful command is not proof; query the actual resource and record exact IDs, branch, and revision.
 - Never invent an API, CLI option, RID, branch, object type, or successful result.
 - Never restore, overwrite, or delete a change you did not create; another agent may share the worktree.
-
-## Escalation
-
 
 ## Response format
 
