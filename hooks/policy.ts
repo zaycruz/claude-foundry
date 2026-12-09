@@ -2701,19 +2701,102 @@ function stable(value: unknown): unknown {
   )
 }
 
-/** Third consecutive identical call (tool + top-level-sorted input) is blocked. */
+/**
+ * The loop guard. It stops an agent that repeats one call and gets nothing new:
+ * the third identical call (tool + top-level-sorted input) is blocked when the
+ * calls before it returned the same result. A repeat whose result changed is not
+ * a loop (polling a build, a status, a log), so it resets the count; a poll of a
+ * read-only wait or status command gets a longer rope. Whatever the results, a
+ * long enough run of one call is still stopped, since a result that varies by
+ * noise is no progress either.
+ */
+export type LoopState = {
+  identity: string
+  /** Consecutive identical calls, this one included. */
+  streak: number
+  /** Consecutive repeats that, as far as is known, returned what the call before returned. Raised on the call, lowered by loopRecord once the result is in. */
+  stuck: number
+  /** Digest of the last result, set by loopRecord. */
+  digest?: string
+}
+
+export const LOOP_LIMIT = 3
+export const LOOP_POLL_LIMIT = 10
+export const LOOP_CAP = 12
+export const LOOP_POLL_CAP = 60
+
+const POLL_WORD = /^(status|wait|logs|health|results|runs|jobs|events|execution-logs|build-logs|build-status|branch-status|branch-index-status)$/
+
+/** A read-only Orthanc command whose last word says it reports on something that is still moving. */
+export function isPollCommand(entry: ManifestCommand | null | undefined): boolean {
+  if (!entry || entry.kind !== 'read-only') return false
+  return POLL_WORD.test(entry.path.trim().split(/\s+/).at(-1) ?? '')
+}
+
+export type LoopKind = 'stuck' | 'cap'
+
 export function loopStep(
-  previous: { identity: string; streak: number } | null,
+  previous: LoopState | null,
   tool: string,
   input: unknown,
-): { next: { identity: string; streak: number }; reason: string | null } {
+  poll = false,
+): { next: LoopState; reason: string | null; kind: LoopKind | null; repeat: boolean } {
   const identity = JSON.stringify({ input: stable(input), tool })
-  const streak = previous?.identity === identity ? previous.streak + 1 : 1
-  const reason =
-    streak > 2
-      ? 'Loop guard blocks a third identical tool call. Use existing evidence or change the experiment.'
-      : null
-  return { next: { identity, streak }, reason }
+  const repeat = previous?.identity === identity
+  const streak = repeat ? previous.streak + 1 : 1
+  const stuck = repeat ? previous.stuck + 1 : 0
+  const limit = poll ? LOOP_POLL_LIMIT : LOOP_LIMIT
+  const cap = poll ? LOOP_POLL_CAP : LOOP_CAP
+  const next: LoopState = { identity, streak, stuck, ...(repeat && previous.digest !== undefined ? { digest: previous.digest } : {}) }
+  if (streak > cap) {
+    return { next, repeat, kind: 'cap', reason: `Loop guard blocks identical tool call number ${streak}, whatever it returned. Use existing evidence or change the experiment.` }
+  }
+  if (stuck >= limit - 1) {
+    return {
+      next,
+      repeat,
+      kind: 'stuck',
+      reason:
+        limit === LOOP_LIMIT
+          ? 'Loop guard blocks a third identical tool call. Use existing evidence or change the experiment.'
+          : `Loop guard blocks identical tool call number ${streak}: the last ${stuck} returned the same result. Use existing evidence or change the experiment.`,
+    }
+  }
+  return { next, reason: null, kind: null, repeat }
+}
+
+/** After the call: a result that differs from the last identical call's clears the stuck count. */
+export function loopRecord(state: LoopState | null, identity: string, digest: string): LoopState | null {
+  if (state === null || state.identity !== identity) return state
+  const changed = state.digest !== undefined && state.digest !== digest
+  return { ...state, digest, stuck: changed ? 0 : state.stuck }
+}
+
+/** The identity loopStep gave a call, for loopRecord. */
+export function loopIdentity(tool: string, input: unknown): string {
+  return JSON.stringify({ input: stable(input), tool })
+}
+
+/**
+ * A short digest of a tool result, to tell "the same answer again" from "the answer moved".
+ * Timestamps and elapsed-time fields are left out first: they change on every call and say nothing about progress.
+ */
+export function resultDigest(result: unknown): string {
+  let text: string
+  try {
+    text = typeof result === 'string' ? result : (JSON.stringify(result) ?? '')
+  } catch {
+    text = String(result)
+  }
+  text = text
+    .replace(/\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?/g, '')
+    .replace(/"?(?:duration|elapsed|took|duration_ms|elapsed_ms|durationMs|elapsedMs|latency_ms)"?\s*[:=]\s*[\d.]+/gi, '')
+  let hash = 0x811c9dc5
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return `${text.length}:${hash.toString(16)}`
 }
 
 // Raw `git push` from a Foundry clone skips Orthanc's default-branch refusal.
