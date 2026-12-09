@@ -9,7 +9,7 @@ Invoke `palantir-foundry-tools` first. Apply its [shared execution policy](../pa
 
 ## Process
 
-1. **Verify the handoff.** Require an approved architecture and its Solution Designer identifier. Use current MCP documentation to confirm SuperRepo availability, enrollment, and component coverage. Record beta, preview, and unsupported-component constraints. Stop if the approved topology is missing.
+1. **Verify the handoff.** Require an approved architecture and its Solution Designer identifier. When unsure, use current MCP documentation to confirm SuperRepo availability, enrollment, and component coverage. Record beta, preview, and unsupported-component constraints. Stop if the approved topology is missing.
 
 2. **Inventory implementation units.** Classify every component as SOO, owned Ontology, imported Ontology, NOO, client-facing application, backend-only service, or Foundry-native exception. Record its owner, permissions, release cadence, installation target, and product boundary.
 
