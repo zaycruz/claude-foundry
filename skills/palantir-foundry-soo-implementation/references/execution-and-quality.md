@@ -4,7 +4,7 @@ Load this reference at the first compute, processing-mode, quality, monitoring, 
 
 ## Compute engine
 
-Use current Palantir MCP documentation and dataset statistics. Evaluate required APIs, supported Expectation and Check severities, volume, row width, joins, aggregation, shuffle, skew, memory, concurrency, build-time objective, and growth.
+Use dataset statistics, and current Palantir MCP documentation when unsure of a required API or severity. Evaluate required APIs, supported Expectation and Check severities, volume, row width, joins, aggregation, shuffle, skew, memory, concurrency, build-time objective, and growth.
 
 Start with Polars as the lightweight candidate. Select Spark when required features or distributed scale justify it. For Spark, use `get_spark_profile_documentation`. Record partitioning, shuffle and skew strategy, profile, and driver and executor needs. Record the selected and rejected engines, evidence, limitations, and reversal condition.
 
