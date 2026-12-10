@@ -408,6 +408,22 @@ not create.
 
 Run `claude auto-mode critique` after editing.
 
+## What the mod runs, sends and reads
+
+- **Runs:** the local `orthanc` binary (from `PATH` or `ORTHANC_BIN`) and nothing
+  else. Orthanc talks to your Foundry stack, so the only host the mod's work
+  reaches is your own `*.palantirfoundry.com` stack, declared as
+  `network.hosts` in `plugin.json`. The mod does not call Foundry itself and
+  has no fallback to REST.
+- **Credentials:** the mod never reads, stores or sends a Foundry token. Orthanc
+  keeps it (see Install), and Claude never sees it.
+- **Optional export:** traces go out only to an endpoint you configure
+  (see [Tracing](#tracing)), and not at all before you do. It is the one other
+  network destination the mod can use, and it is yours.
+- **Reads:** `~/.claude/foundry/otel.env` (only for tracing; never run) and
+  `op read` for a `op://` reference you put in it.
+- **No telemetry** goes to the plugin's author.
+
 ## Tracing
 
 Each turn that touches Foundry (Orthanc tools, Orthanc in Bash, a gated call, a
