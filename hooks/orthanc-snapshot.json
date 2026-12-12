@@ -88,6 +88,33 @@
         ]
       },
       "operator_approval_scope": "always",
+      "path": "admin marking member add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "admin marking member list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "operator_approval": {
+        "when_all_flags": [
+          "--apply"
+        ]
+      },
+      "operator_approval_scope": "always",
+      "path": "admin marking member remove"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "operator_approval": {
+        "when_all_flags": [
+          "--apply"
+        ]
+      },
+      "operator_approval_scope": "always",
       "path": "admin marking replace"
     },
     {
@@ -3329,7 +3356,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.21",
-  "orthanc_tag": "v0.7.21",
+  "min_orthanc": "0.7.22",
+  "orthanc_tag": "v0.7.22",
   "snapshot_version": 1
 }

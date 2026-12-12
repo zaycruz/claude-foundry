@@ -8,7 +8,7 @@
 // manifest had, so a new field shows up here.
 // prettier-ignore
 export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
-  "orthanc_version": "0.7.21",
+  "orthanc_version": "0.7.22",
   "schema_version": "foundry-agent-v1",
   "entry_keys": ["args","auth","credential_store","description","effect","example","failure_state","help","hidden","input","kind","local_effect","mutation_risk","operator_approval","operator_approval_scope","path","requires"],
   "arg_keys": ["default","flag","help","hidden","kind","name","repeatable","required","short","takes_value","values"],
@@ -21,9 +21,12 @@ export const SNAPSHOT = /* BEGIN SNAPSHOT */ {
     {"auth":"bearer-token","kind":"read-only","path":"admin group member list"},
     {"args":[{"flag":"--allow-empty","takes_value":false},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin group member remove"},
     {"auth":"bearer-token","kind":"read-only","path":"admin group search"},
-    {"args":[{"flag":"--description","takes_value":true},{"flag":"--category-id","takes_value":true},{"flag":"--administrator","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin marking create"},
+    {"args":[{"flag":"--description","takes_value":true},{"flag":"--category-id","takes_value":true},{"flag":"--administrator","takes_value":true},{"flag":"--member","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin marking create"},
     {"auth":"bearer-token","kind":"read-only","path":"admin marking get"},
     {"auth":"bearer-token","kind":"read-only","path":"admin marking list"},
+    {"args":[{"flag":"--principal","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin marking member add"},
+    {"auth":"bearer-token","kind":"read-only","path":"admin marking member list"},
+    {"args":[{"flag":"--principal","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin marking member remove"},
     {"args":[{"flag":"--description","takes_value":true},{"flag":"--apply","takes_value":false}],"auth":"bearer-token","kind":"mutation","operator_approval":{"when_all_flags":["--apply"]},"operator_approval_scope":"always","path":"admin marking replace"},
     {"auth":"bearer-token","kind":"read-only","path":"admin org available-roles"},
     {"auth":"bearer-token","kind":"mutation","path":"admin org create"},

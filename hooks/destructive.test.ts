@@ -433,7 +433,7 @@ test('D11: the words the operator is told match the words the guard reads', asyn
   }
 })
 
-// Every one of the 51 command names in the pinned hooks/orthanc-snapshot.json
+// Every one of the 56 command names in the pinned hooks/orthanc-snapshot.json
 // that carries a word from the table, each read against that command's own
 // description in the released agent-manifest, plus the names a reader could
 // mistake for one. The table is copied rather than read because the plugin
@@ -446,18 +446,21 @@ test('D11: the words the operator is told match the words the guard reads', asyn
 //   jq -r '.commands[].path' hooks/orthanc-snapshot.json
 //     | grep -Ei '(^|[- _])(delete|remove|uninstall|purge|discard|clear|reset|revert|replace|repair|overwrite|truncate|abort|revoke|unprotect|destroy|wipe|erase)([- _]|$)'
 //     | wc -l
-const SURFACE_TRUE = 51
+const SURFACE_TRUE = 56
 const SURFACE: [string, boolean][] = [
   ['admin group delete', true],
   ['admin group member remove', true],
+  ['admin marking member remove', true],
   ['admin marking replace', true],
   ['admin org replace', true],
+  ['aip-agents sessions delete', true],
   ['alias clear', true],
   ['alias remove', true],
   ['auth delete', true],
   ['automate delete', true],
   ['branch-protection project policy delete', true],
   ['branch-protection repo unprotect', true],
+  ['compute functions delete', true],
   ['configure delete', true],
   ['connectivity code-import remove-importer', true],
   ['connectivity import delete', true],
@@ -467,6 +470,8 @@ const SURFACE: [string, boolean][] = [
   ['dataset branches delete', true],
   ['dataset files delete', true],
   ['dataset transactions abort', true],
+  ['dev-console operations remove', true],
+  ['dev-console projects remove', true],
   ['dev-console scope remove', true],
   ['devops draft abort', true],
   ['global-branch remove-repo', true],
