@@ -454,6 +454,20 @@ other value counts as `client-prod`. Only `zap-sandbox` and `eval` turns are
 training-eligible. Both keys can go in `otel.env`, but an environment value
 wins over the file's.
 
+`FOUNDRY_TRACE_FULL_IO=1` (or `true`, `on`) adds the input and output of every
+non-Foundry tool call (Read, Write, Edit, Bash, other MCP tools) to its span,
+and makes the mod's own (`foundry:`) subagents record each turn's prompt and
+final answer, continued turns included. It is off by default and fails closed:
+it applies only to turns that are training-eligible (`zap-sandbox` or
+`eval`) both when they start and when they are exported, and is forced off
+on `client-prod` and unclassified turns whatever the flag says. A subagent's
+remembered prompt is kept only for the profile it was given under, and is
+dropped on a profile switch. `FOUNDRY_OTEL_TOOL_IO=off` wins over it, and
+`otel.env` cannot turn tool I/O back on against the environment's `off`. Each payload is
+redacted first, as every exported value is, then cut to 32 KiB. The root
+carries `foundry.full_io` to say whether the turn got it. It can go in
+`otel.env`; an environment value wins over the file's.
+
 ## Develop
 
 ```

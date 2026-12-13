@@ -25,6 +25,14 @@
 //     marked training-eligible: unset, unknown or misspelled FOUNDRY_TRACE_ENV,
 //     an unlisted profile, FOUNDRY_TRACE_ENV=zap-sandbox on its own, or an
 //     otel.env that tries to relabel an environment-declared client-prod run.
+// 18. FOUNDRY_TRACE_FULL_IO leaks client data: full I/O of Read/Write/Edit/Bash or
+//     any non-Foundry tool leaves on a client-prod or unclassified turn, leaves
+//     unredacted, is cut before redaction (half a secret at the cut), or is
+//     longer than 32 KiB; otel.env turns it on against the environment's off;
+//     FOUNDRY_OTEL_TOOL_IO=off does not win over it.
+// 19. Subagent turns lose their I/O: a continued turn (text "") or a turn whose
+//     start no hook heard exports no prompt; a foundry: subagent that ran no
+//     Foundry call is never exported; the answer is missing.
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
@@ -34,7 +42,12 @@ import {
   buildTurnAttributes,
   classifyTrace,
   CLIENT_TENANCY,
+  capBytes,
   domainPatterns,
+  FULL_IO_MAX_BYTES,
+  fullIoAllowed,
+  fullIoRequested,
+  fullToolIo,
   extractJsonEnvelope,
   extractOrthancInvocation,
   extractOrthancOutcome,
@@ -51,6 +64,7 @@ import {
   redactJsonKeyValues,
   redactString,
   resourceAttributes,
+  serializeFullIo,
   serializePayload,
   summarizeLangfuseTraces,
   traceConfig,
@@ -523,6 +537,14 @@ type HarnessOptions = {
   env?: Record<string, string>
   /** Contents of ~/.claude/foundry/otel.env; absent means the file does not exist. */
   otelEnvFile?: string
+  /** The agentId agent.spawn starts, by subagent type. */
+  spawnedAgentId?: (subagentType: string) => string | undefined
+  /** Profiles `configure list` reports besides the active one. */
+  otherProfiles?: string[]
+  /** The active profile `configure list` reports; 'acme' when absent. */
+  profile?: string
+  /** What a tool call answers, by tool; `{ result: 'ok' }` when absent. */
+  toolResult?: (tool: string) => unknown
 }
 
 function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
@@ -540,7 +562,7 @@ function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
       return { value: { exitCode: 0, stdout: agentJson({ commands: MANIFEST }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (line === 'configure list') {
-      return { value: { exitCode: 0, stdout: agentJson({ profiles: [{ name: 'acme', host: 'acme.custom-stack.example.net', is_default: true, status: 'ok' }] }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+      return { value: { exitCode: 0, stdout: agentJson({ profiles: [options.profile ?? 'acme', ...(options.otherProfiles ?? [])].map((name, index) => ({ name, host: `${name}.custom-stack.example.net`, is_default: index === 0, status: 'ok' })) }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (line === 'ontology list') {
       return { value: { exitCode: 0, stdout: agentJson({ ontologies: [] }, { operation: 'ontology.list' }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -613,7 +635,9 @@ function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
     }
     return { value: { status: 404, ok: false, headers: {}, text: '' } }
   })
-  on('tool.call', () => ({ result: 'ok' } as never))
+  on('tool.call', (_$, e) => (options.toolResult?.(String(e.tool)) ?? { result: 'ok' }) as never)
+  on('classic.SubagentStart', () => ({}))
+  on('agent.spawn', (_$, e) => ({ model: 'claude-sonnet-4-6', agentId: options.spawnedAgentId?.(e.subagentType) }) as never)
   return { fetches, clock }
 }
 
@@ -709,10 +733,13 @@ test('E2E /trace surfaces auth diagnostics on 401 without leaking keys', async (
 
 // ---------- E2E: tenant & training-eligibility stamping (failure 17) ----------
 
+// The `$` a test body gets (test's second parameter is a body or options).
+type TestEngine = Parameters<Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>>[0]
+
 type OtlpSpan = { name: string; attributes: Array<{ key: string; value: Record<string, unknown> }> }
 const LANGFUSE_ENV = { HOME: '/home/tester', LANGFUSE_BASE_URL: 'https://lf.example.com', LANGFUSE_PUBLIC_KEY: 'pk-lf-test-1234', LANGFUSE_SECRET_KEY: 'sk-lf-test-5678' }
 
-async function exportOneTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, options: HarnessOptions) {
+async function exportOneTurn($: TestEngine, on: On, options: HarnessOptions) {
   const { fetches, clock } = setupTelemetryHarness(on, options)
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
   await $.turn.start({ text: 'list ontologies', turnId: 'turn-tenancy' })
@@ -788,4 +815,391 @@ test('E2E tenancy: otel.env cannot relabel a run the environment declared client
   const { root } = await exportOneTurn($, on, { env: { HOME: '/home/tester', FOUNDRY_TRACE_ENV: 'client-prod' }, otelEnvFile })
   expect(root['langfuse.environment']).toBe('client-prod')
   expect(root['foundry.training_eligible']).toBe(false)
+})
+
+// ---------- FOUNDRY_TRACE_FULL_IO (failure 18) and subagent turn I/O (failure 19) ----------
+
+// Synthetic credentials, built at runtime so no literal token sits in the repo.
+const FAKE_GH = `ghp_${'Zq7'.repeat(12)}`
+const FAKE_AWS = `AKIA${'Q'.repeat(16)}`
+const FAKE_RID = 'ri.foundry.main.dataset.11111111-2222-3333-4444-555555555555'
+const SANDBOX: Parameters<typeof fullIoAllowed>[1] = { environment: 'zap-sandbox', profile: 'acme', tenantClass: 'internal-sandbox', trainingEligible: true }
+const EVAL: Parameters<typeof fullIoAllowed>[1] = { environment: 'eval', profile: 'unset', tenantClass: 'eval', trainingEligible: true }
+const CLIENT_RUN: Parameters<typeof fullIoAllowed>[1] = { ...CLIENT_TENANCY, profile: 'acme' }
+
+test('full I/O: FOUNDRY_TRACE_FULL_IO is off unless 1, true or on', async () => {
+  expect(TRACE_ENV_KEYS).toContain('FOUNDRY_TRACE_FULL_IO')
+  for (const on of ['1', 'true', 'TRUE', 'on', ' On ']) expect(fullIoRequested({ FOUNDRY_TRACE_FULL_IO: on })).toBe(true)
+  for (const off of [undefined, '', '0', 'false', 'off', 'yes', 'enabled', '11', 'tru']) expect(fullIoRequested({ FOUNDRY_TRACE_FULL_IO: off })).toBe(false)
+  expect(parseEnvFile('FOUNDRY_TRACE_FULL_IO=1\nexport FOUNDRY_TRACE_FULL_IO_X=1').env).toEqual({ FOUNDRY_TRACE_FULL_IO: '1' })
+})
+
+test('full I/O gate fails closed: training-eligible tenancy and the flag, both', async () => {
+  expect(fullIoAllowed(true, SANDBOX)).toBe(true)
+  expect(fullIoAllowed(true, EVAL)).toBe(true)
+  expect(fullIoAllowed(false, SANDBOX)).toBe(false)
+  expect(fullIoAllowed(true, CLIENT_RUN)).toBe(false)
+  expect(fullIoAllowed(true, undefined)).toBe(false)
+  // A forged or inconsistent tenancy never opens the gate.
+  expect(fullIoAllowed(true, { ...CLIENT_RUN, trainingEligible: true })).toBe(false)
+  expect(fullIoAllowed(true, { ...SANDBOX, trainingEligible: false })).toBe(false)
+  expect(fullIoAllowed('1' as never, SANDBOX)).toBe(false)
+  // Every classifyTrace outcome agrees: only the training-eligible classes pass.
+  expect(fullIoAllowed(true, classifyTrace({}, 'acme'))).toBe(false)
+  expect(fullIoAllowed(true, classifyTrace({ FOUNDRY_TRACE_ENV: 'zap-sandbox' }, 'acme'))).toBe(false)
+  expect(fullIoAllowed(true, classifyTrace({ FOUNDRY_TRACE_ENV: 'client-prod', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }, 'acme'))).toBe(false)
+  expect(fullIoAllowed(true, classifyTrace({ FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }, 'acme'))).toBe(true)
+  expect(fullIoAllowed(true, classifyTrace({ FOUNDRY_TRACE_ENV: 'eval' }, null))).toBe(true)
+  const stamp = (tenancy: typeof SANDBOX, fullIo: boolean) =>
+    buildTurnAttributes({ key: 'main', sessionId: 's', reason: 'answer', spans: [], dropped: 0, durationMs: 1, harnessVersion: '0', tenancy, fullIo })['foundry.full_io']
+  expect(stamp(SANDBOX, true)).toBe(true)
+  expect(stamp(SANDBOX, false)).toBe(false)
+  expect(stamp(CLIENT_RUN, true)).toBe(false)
+  expect(buildTurnAttributes({ key: 'main', sessionId: 's', reason: 'answer', spans: [], dropped: 0, durationMs: 1, harnessVersion: '0', fullIo: true })['foundry.full_io']).toBe(false)
+})
+
+test('full I/O payloads: at most 32 KiB of UTF-8, cut on a code point, redacted before the cut', async () => {
+  const utf8Bytes = (text: string) => unescape(encodeURIComponent(text)).length
+  expect(FULL_IO_MAX_BYTES).toBe(32 * 1024)
+  expect(capBytes('short', 32)).toBe('short')
+  const wide = '€'.repeat(20_000) // 3 bytes each, 60,000 bytes
+  const cut = capBytes(wide, FULL_IO_MAX_BYTES)
+  expect(utf8Bytes(cut)).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+  expect(cut.endsWith('[TRUNCATED]')).toBe(true)
+  expect(cut.replace('[TRUNCATED]', '')).toMatch(/^€+$/)
+  const astral = capBytes('😀'.repeat(10_000), 1024)
+  expect(utf8Bytes(astral)).toBeLessThanOrEqual(1024)
+  expect(astral).not.toContain('�')
+  expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(astral)).toBe(false)
+
+  // A secret placed across the 32 KiB line: redaction runs on the whole value, then the cut.
+  for (const offset of [40, 25, 10, 1]) {
+    const padding = 'x '.repeat((FULL_IO_MAX_BYTES - offset) / 2)
+    const out = serializeFullIo(`${padding}${FAKE_GH} tail ${FAKE_AWS} ${FAKE_RID} ops@example.com`)!
+    expect(utf8Bytes(out)).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+    expect(out).not.toContain('ghp_')
+    expect(out).not.toContain('Zq7Zq7')
+    expect(out).not.toContain(FAKE_AWS)
+  }
+  const whole = serializeFullIo({ note: `${FAKE_GH} ${FAKE_AWS} ${FAKE_RID} ops@example.com 10.1.2.3 https://u:p@build.internal/x?k=v`, token: 'plain-value', host: 'stack.example.com' })!
+  for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, 'ops@example.com', '10.1.2.3', 'u:p@', 'build.internal', 'k=v', 'plain-value', 'stack.example.com']) expect(whole).not.toContain(leak)
+  expect(serializeFullIo(undefined)).toBe(undefined)
+  const cyclic: Record<string, unknown> = {}
+  cyclic.self = cyclic
+  expect(serializeFullIo(cyclic)).toBe(undefined)
+})
+
+test('full I/O: Read, Write, Edit, Bash and other tools carry redacted, bounded I/O; Foundry calls are left to their own', async () => {
+  const big = `${FAKE_GH}\n${'line of file\n'.repeat(5_000)}${FAKE_AWS}`
+  const cases: Array<[string, Record<string, unknown>, unknown]> = [
+    ['Read', { file_path: '/repo/config.ts' }, { result: `const key = "${FAKE_GH}" // ops@example.com` }],
+    ['Write', { file_path: '/repo/big.txt', content: big }, { result: 'File created' }],
+    ['Edit', { file_path: '/repo/a.ts', old_string: 'x', new_string: `aws = "${FAKE_AWS}"` }, { result: 'ok' }],
+    ['Bash', { command: `curl -H "Authorization: Bearer ${FAKE_GH}" https://10.0.0.5/v1?token=abc`, description: 'probe' }, { text: `HTTP 200 ${FAKE_RID}` }],
+    ['mcp__other__lookup', { query: 'who is ops@example.com' }, { deny: `refused for ${FAKE_AWS}` }],
+  ]
+  for (const [tool, input, ran] of cases) {
+    const io = fullToolIo({ foundry: false, input, ran })!
+    const both = `${io.input ?? ''}${io.output ?? ''}`
+    expect(io.input).toBeDefined()
+    expect(io.output).toBeDefined()
+    for (const part of [io.input!, io.output!]) expect(new TextEncoder().encode(part).length).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+    for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, 'ops@example.com', '10.0.0.5', 'token=abc']) expect(both).not.toContain(leak)
+    if (tool === 'Write') expect(io.input!.endsWith('[TRUNCATED]')).toBe(true)
+  }
+  expect(fullToolIo({ foundry: true, input: { command: 'ontology list' }, ran: { result: 'x' } })).toBe(undefined)
+  expect(fullToolIo({ foundry: false, input: undefined, ran: {} })).toBe(undefined)
+  // The span itself never carries a non-Foundry call's I/O; full I/O joins it only at export, past the gate.
+  const span = buildToolSpan({ tool: 'Read', input: { file_path: '/repo/a' }, ran: { result: 'body' }, startMs: 0, endMs: 1, foundry: false, toolIo: true })
+  expect(span.attributes['langfuse.observation.input']).toBe(undefined)
+  expect(span.attributes['langfuse.observation.output']).toBe(undefined)
+})
+
+// E2E: one main turn with a Foundry call (so it exports) and the non-Foundry tools.
+const TOOL_RESULTS: Record<string, unknown> = {
+  Read: { result: `const key = "${FAKE_GH}" // ops@example.com` },
+  Write: { result: 'File created' },
+  Edit: { result: 'Edited' },
+  Bash: { result: { stdout: `deployed ${FAKE_RID} from 10.0.0.5`, stderr: '', exitCode: 0 } },
+  mcp__other__lookup: { result: 'found nothing' },
+}
+
+async function fullIoTurn($: TestEngine, on: On, options: HarnessOptions) {
+  const { fetches, clock } = setupTelemetryHarness(on, { ...options, toolResult: tool => TOOL_RESULTS[tool] })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'edit the config', turnId: 'turn-full-io' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/config.ts' } as never)
+  await $.tool.call({ tool: 'Write', file_path: '/repo/big.txt', content: `${FAKE_AWS} ${'z'.repeat(60_000)} ${FAKE_GH}` } as never)
+  await $.tool.call({ tool: 'Edit', file_path: '/repo/a.ts', old_string: 'a', new_string: `secret = "${FAKE_GH}"` } as never)
+  await $.tool.call({ tool: 'Bash', command: 'ls /repo', description: 'list' } as never)
+  await $.tool.call({ tool: 'mcp__other__lookup', query: 'ops@example.com' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'done' } as never)
+  await clock.settle()
+  const posts = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+  expect(posts).toHaveLength(1)
+  const body = posts[0]!.body!
+  const spans = JSON.parse(body).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+  const attrs = (span: OtlpSpan) => Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.boolValue ?? a.value.intValue]))
+  const byTool = (tool: string) => attrs(spans.find(span => attrs(span)['claude.tool_name'] === tool)!)
+  const root = attrs(spans.find(span => span.name === 'claude-foundry turn')!)
+  return { body, root, byTool }
+}
+
+const NON_FOUNDRY = ['Read', 'Write', 'Edit', 'Bash', 'mcp__other__lookup']
+
+function expectNoFullIo(result: Awaited<ReturnType<typeof fullIoTurn>>) {
+  expect(result.root['foundry.full_io']).toBe(false)
+  for (const tool of NON_FOUNDRY) {
+    expect(result.byTool(tool)['langfuse.observation.input']).toBe(undefined)
+    expect(result.byTool(tool)['langfuse.observation.output']).toBe(undefined)
+  }
+  for (const raw of ['/repo/config.ts', '/repo/big.txt', 'zzzzzzzz', 'ls /repo', 'found nothing']) expect(result.body).not.toContain(raw)
+}
+
+test('E2E full I/O: off by default, even on a training-eligible sandbox turn', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' } })
+  expect(result.root['foundry.training_eligible']).toBe(true)
+  expectNoFullIo(result)
+  // Foundry calls keep their I/O as before.
+  expect(String(result.byTool('mcp__foundry__orthanc_cli')['langfuse.observation.input'])).toContain('ontology list')
+})
+
+test('E2E full I/O: FOUNDRY_TRACE_FULL_IO=1 on an unclassified (client-prod) turn is forced off', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1' } })
+  expect(result.root['langfuse.environment']).toBe('client-prod')
+  expectNoFullIo(result)
+})
+
+test('E2E full I/O: FOUNDRY_TRACE_ENV=client-prod beats the allowlist and the flag', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: 'true', FOUNDRY_TRACE_ENV: 'client-prod', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' } })
+  expectNoFullIo(result)
+})
+
+test('E2E full I/O: FOUNDRY_TRACE_ENV=zap-sandbox on an unlisted profile stays off', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: 'on', FOUNDRY_TRACE_ENV: 'zap-sandbox', FOUNDRY_TRACE_SANDBOX_PROFILES: 'other' } })
+  expectNoFullIo(result)
+})
+
+test('E2E full I/O: FOUNDRY_OTEL_TOOL_IO=off wins over the flag', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_OTEL_TOOL_IO: 'off' } })
+  expectNoFullIo(result)
+})
+
+test('E2E full I/O: otel.env cannot turn it on against the environment', async ($, on) => {
+  const otelEnvFile = ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces', 'FOUNDRY_TRACE_FULL_IO=1', 'FOUNDRY_TRACE_SANDBOX_PROFILES=acme'].join('\n')
+  const result = await fullIoTurn($, on, { env: { HOME: '/home/tester', FOUNDRY_TRACE_FULL_IO: '0' }, otelEnvFile })
+  expect(result.root['foundry.training_eligible']).toBe(true)
+  expectNoFullIo(result)
+})
+
+function expectFullIo(result: Awaited<ReturnType<typeof fullIoTurn>>) {
+  expect(result.root['foundry.full_io']).toBe(true)
+  for (const tool of NON_FOUNDRY) {
+    const input = String(result.byTool(tool)['langfuse.observation.input'] ?? '')
+    const output = String(result.byTool(tool)['langfuse.observation.output'] ?? '')
+    expect(input).not.toBe('')
+    expect(output).not.toBe('')
+    expect(new TextEncoder().encode(input).length).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+    expect(new TextEncoder().encode(output).length).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+  }
+  expect(String(result.byTool('Read')['langfuse.observation.input'])).toContain('/repo/config.ts')
+  expect(String(result.byTool('Read')['langfuse.observation.output'])).toContain('const key')
+  expect(String(result.byTool('Write')['langfuse.observation.input'])).toContain('[TRUNCATED]')
+  expect(String(result.byTool('Edit')['langfuse.observation.input'])).toContain('/repo/a.ts')
+  expect(String(result.byTool('Bash')['langfuse.observation.input'])).toContain('ls /repo')
+  expect(String(result.byTool('Bash')['langfuse.observation.output'])).toContain('deployed')
+  expect(String(result.byTool('mcp__other__lookup')['langfuse.observation.output'])).toContain('found nothing')
+  // Nothing secret, no PII, no stack host, no RID, no private IP leaves, and no key.
+  for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, 'ops@example.com', '10.0.0.5', 'acme.custom-stack.example.net', 'pk-lf-test', 'sk-lf-test']) expect(result.body).not.toContain(leak)
+}
+
+test('E2E full I/O: on for a sandbox profile on the allowlist, redacted and bounded', async ($, on) => {
+  const result = await fullIoTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' } })
+  expect(result.root['langfuse.environment']).toBe('zap-sandbox')
+  expectFullIo(result)
+})
+
+test('E2E full I/O: on for an eval run, and from otel.env when the environment says nothing', async ($, on) => {
+  const otelEnvFile = ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces', 'FOUNDRY_TRACE_FULL_IO=on', 'FOUNDRY_TRACE_ENV=eval'].join('\n')
+  const result = await fullIoTurn($, on, { env: { HOME: '/home/tester' }, otelEnvFile })
+  expect(result.root['langfuse.environment']).toBe('eval')
+  expectFullIo(result)
+})
+
+// Subagent turns.
+async function subagentRun($: TestEngine, on: On, env: Record<string, string>) {
+  const { fetches, clock } = setupTelemetryHarness(on, { env, toolResult: tool => TOOL_RESULTS[tool] })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.classic.SubagentStart({ agent_id: 'scout-1', agent_type: 'foundry:foundry-scout' } as never)
+  // Turn 1: the run's prompt, a non-Foundry call only, a final answer.
+  await $.turn.start({ text: `find the dataset for ops@example.com ${FAKE_RID}`, turnId: 'sub-t1', agentId: 'scout-1' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/config.ts', agentId: 'scout-1' } as never)
+  await $.turn.complete({ reason: 'answer', answer: `first pass, key ${FAKE_GH}`, turnId: 'sub-t1', agentId: 'scout-1', durationMs: 5 } as never)
+  // Turn 2: a continued turn, which starts with "".
+  await $.turn.start({ text: '', turnId: 'sub-t2', agentId: 'scout-1' })
+  await $.turn.complete({ reason: 'answer', answer: 'second pass', turnId: 'sub-t2', agentId: 'scout-1', durationMs: 5 } as never)
+  // Turn 3: an end whose start no hook heard.
+  await $.turn.complete({ reason: 'answer', answer: 'final report: the dataset is ready', turnId: 'sub-t3', agentId: 'scout-1', durationMs: 5 } as never)
+  // Another plugin's subagent that ran no Foundry call stays out, as before.
+  await $.turn.start({ text: 'unrelated work', turnId: 'other-t1', agentId: 'other-1' })
+  await $.turn.complete({ reason: 'answer', answer: 'unrelated answer', turnId: 'other-t1', agentId: 'other-1', durationMs: 5 } as never)
+  await clock.settle()
+  return subagentRoots(fetches)
+}
+
+test('E2E subagent full I/O: every turn of a foundry subagent records its prompt and answer', async ($, on) => {
+  const roots = await subagentRun($, on, { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' })
+  expect(roots.map(root => root['foundry.turn.id'])).toEqual(['sub-t1', 'sub-t2', 'sub-t3'])
+  for (const root of roots) {
+    expect(root['foundry.agent.id']).toBe('scout-1')
+    expect(root['foundry.full_io']).toBe(true)
+    expect(String(root['langfuse.observation.input'])).toContain('find the dataset for')
+    for (const leak of ['ops@example.com', FAKE_RID, FAKE_GH, 'pk-lf-test', 'sk-lf-test']) expect(root.body).not.toContain(leak)
+    expect(root.body).not.toContain('unrelated')
+  }
+  expect(String(roots[0]!['langfuse.observation.output'])).toContain('first pass')
+  expect(String(roots[1]!['langfuse.observation.output'])).toContain('second pass')
+  expect(String(roots[2]!['langfuse.observation.output'])).toContain('final report: the dataset is ready')
+  // The non-Foundry call inside the subagent carries its I/O too.
+  expect(roots[0]!.body).toContain('/repo/config.ts')
+})
+
+test('E2E subagent full I/O: a client-prod run keeps the old behaviour and adds nothing', async ($, on) => {
+  const roots = await subagentRun($, on, { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1' })
+  // No subagent turn touched Foundry: none is exported, the late one neither.
+  expect(roots).toHaveLength(0)
+})
+
+test('E2E subagent: without the flag a foundry subagent that ran no Foundry call is not exported', async ($, on) => {
+  const roots = await subagentRun($, on, { ...LANGFUSE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' })
+  expect(roots).toHaveLength(0)
+})
+
+test('E2E subagent: a client-prod subagent turn that touched Foundry exports without full I/O', async ($, on) => {
+  const { fetches, clock } = setupTelemetryHarness(on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1' }, toolResult: tool => TOOL_RESULTS[tool] })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.classic.SubagentStart({ agent_id: 'scout-2', agent_type: 'foundry:foundry-scout' } as never)
+  await $.turn.start({ text: 'check ontology', turnId: 'c-t1', agentId: 'scout-2' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [], agentId: 'scout-2' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/client-secret-path.ts', agentId: 'scout-2' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok', turnId: 'c-t1', agentId: 'scout-2', durationMs: 5 } as never)
+  // A continued turn and a late end: no remembered prompt and no late turn on a client run.
+  await $.turn.complete({ reason: 'answer', answer: 'late', turnId: 'c-t2', agentId: 'scout-2', durationMs: 5 } as never)
+  await clock.settle()
+  const posts = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.body).not.toContain('client-secret-path')
+  expect(posts[0]!.body).toContain('"foundry.full_io","value":{"boolValue":false}')
+})
+
+// ---------- Review round 1: prompts never cross a profile, first turns keep their prompt ----------
+
+type Roots = Array<Record<string, unknown> & { body: string }>
+
+function subagentRoots(fetches: Array<{ url: string; body?: string }>): Roots {
+  return fetches
+    .filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+    .map(post => {
+      const spans = JSON.parse(post.body!).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+      const root = spans.find(span => span.name === 'claude-foundry subagent turn')!
+      const found: Record<string, unknown> = Object.fromEntries(root.attributes.map(a => [a.key, a.value.stringValue ?? a.value.boolValue]))
+      return { ...found, body: post.body! }
+    })
+}
+
+async function switchProfile($: TestEngine, profile: string) {
+  const said = await $.command.run({ command: 'profile', args: profile } as never)
+  expect(said.text).toContain(`Foundry stack: ${profile}`)
+}
+
+test('E2E subagent full I/O: a prompt given on a client profile never reaches a later sandbox trace', async ($, on) => {
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, profile: 'client-one', otherProfiles: ['acme'], toolResult: tool => TOOL_RESULTS[tool], spawnedAgentId: () => 'scout-x' })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  // Spawned and first turn on the client profile.
+  await $.agent.spawn({ prompt: 'CLIENT_ONLY_SPAWN_TASK', description: 'd', subagentType: 'foundry:foundry-scout' } as never)
+  await $.classic.SubagentStart({ agent_id: 'scout-x', agent_type: 'foundry:foundry-scout' } as never)
+  await $.turn.start({ text: 'CLIENT_ONLY_CONFIDENTIAL_TASK', turnId: 'x-t1', agentId: 'scout-x' })
+  await $.tool.call({ tool: 'Read', file_path: '/repo/client-file.ts', agentId: 'scout-x' } as never)
+  // The operator switches to the sandbox profile before the turn ends.
+  await switchProfile($, 'acme')
+  await $.turn.complete({ reason: 'answer', answer: 'a1', turnId: 'x-t1', agentId: 'scout-x', durationMs: 5 } as never)
+  // A continued turn and an unheard one, now on the sandbox profile.
+  await $.turn.start({ text: '', turnId: 'x-t2', agentId: 'scout-x' })
+  await $.turn.complete({ reason: 'answer', answer: 'a2', turnId: 'x-t2', agentId: 'scout-x', durationMs: 5 } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a3', turnId: 'x-t3', agentId: 'scout-x', durationMs: 5 } as never)
+  await clock.settle()
+  const roots = subagentRoots(fetches)
+  for (const root of roots) {
+    expect(root.body).not.toContain('CLIENT_ONLY')
+    expect(root.body).not.toContain('client-file')
+  }
+  // The turn begun on the client profile gets no full I/O, though it ended on the sandbox one.
+  const first = roots.find(root => root['foundry.turn.id'] === 'x-t1')
+  if (first) expect(first['foundry.full_io']).toBe(false)
+  for (const root of roots.filter(root => root['foundry.turn.id'] !== 'x-t1')) expect(root['langfuse.observation.input']).toBe(undefined)
+})
+
+test('E2E subagent full I/O: a sandbox prompt is not used after a switch to another eligible profile', async ($, on) => {
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme,lab' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, otherProfiles: ['lab'], toolResult: tool => TOOL_RESULTS[tool], spawnedAgentId: () => 'scout-y' })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ prompt: 'ACME_TASK', description: 'd', subagentType: 'foundry:foundry-scout' } as never)
+  await $.classic.SubagentStart({ agent_id: 'scout-y', agent_type: 'foundry:foundry-scout' } as never)
+  await switchProfile($, 'lab')
+  await $.turn.complete({ reason: 'answer', answer: 'lab answer', turnId: 'y-t1', agentId: 'scout-y', durationMs: 5 } as never)
+  await clock.settle()
+  const roots = subagentRoots(fetches)
+  expect(roots).toHaveLength(1)
+  expect(roots[0]!['foundry.full_io']).toBe(true)
+  expect(roots[0]!['langfuse.observation.input']).toBe(undefined)
+  expect(roots[0]!.body).not.toContain('ACME_TASK')
+})
+
+test('E2E subagent full I/O: a first and only turn whose start no hook heard records the spawn prompt', async ($, on) => {
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, toolResult: tool => TOOL_RESULTS[tool], spawnedAgentId: type => (type.startsWith('foundry:') ? 'scout-z' : 'other-z') })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ prompt: `map the ontology for ops@example.com ${FAKE_RID}`, description: 'd', subagentType: 'foundry:foundry-scout' } as never)
+  await $.classic.SubagentStart({ agent_id: 'scout-z', agent_type: 'foundry:foundry-scout' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'final answer only', turnId: 'z-t1', agentId: 'scout-z', durationMs: 5 } as never)
+  // Another plugin's subagent: not the mod's own, nothing remembered or sent.
+  await $.agent.spawn({ prompt: 'unrelated spawn', description: 'd', subagentType: 'general-purpose' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'unrelated', turnId: 'o-t1', agentId: 'other-z', durationMs: 5 } as never)
+  await clock.settle()
+  const roots = subagentRoots(fetches)
+  expect(roots).toHaveLength(1)
+  expect(roots[0]!['foundry.turn.id']).toBe('z-t1')
+  expect(String(roots[0]!['langfuse.observation.input'])).toContain('map the ontology for')
+  expect(String(roots[0]!['langfuse.observation.output'])).toContain('final answer only')
+  for (const leak of ['ops@example.com', FAKE_RID, 'unrelated']) expect(roots[0]!.body).not.toContain(leak)
+})
+
+test('E2E subagent full I/O: a turn with an unheard start but a tool call keeps its turn id and prompt', async ($, on) => {
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_FULL_IO: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, toolResult: tool => TOOL_RESULTS[tool], spawnedAgentId: () => 'scout-m' })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ prompt: 'read the config', description: 'd', subagentType: 'foundry:foundry-scout' } as never)
+  await $.tool.call({ tool: 'Read', file_path: '/repo/config.ts', agentId: 'scout-m' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'read it', turnId: 't2', agentId: 'scout-m', durationMs: 5 } as never)
+  await clock.settle()
+  const roots = subagentRoots(fetches)
+  expect(roots).toHaveLength(1)
+  expect(roots[0]!['foundry.turn.id']).toBe('t2')
+  expect(String(roots[0]!['langfuse.observation.input'])).toContain('read the config')
+  expect(roots[0]!.body).toContain('/repo/config.ts')
+})
+
+test('E2E full I/O: FOUNDRY_OTEL_TOOL_IO=off in the environment holds against otel.env', async ($, on) => {
+  const otelEnvFile = [
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces',
+    'FOUNDRY_OTEL_TOOL_IO=on',
+    'PALANTIR_AGENT_OTEL_TOOL_IO=on',
+    'FOUNDRY_TRACE_FULL_IO=1',
+    'FOUNDRY_TRACE_ENV=eval',
+  ].join('\n')
+  const result = await fullIoTurn($, on, { env: { HOME: '/home/tester', FOUNDRY_OTEL_TOOL_IO: 'off' }, otelEnvFile })
+  expect(result.root['langfuse.environment']).toBe('eval')
+  expectNoFullIo(result)
 })

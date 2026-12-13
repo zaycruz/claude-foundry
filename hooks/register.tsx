@@ -135,6 +135,9 @@ import {
   buildTurnAttributes,
   classifyTrace,
   domainPatterns,
+  fullIoAllowed,
+  fullIoRequested,
+  fullToolIo,
   hostPattern,
   langfuseApiBase,
   otlpBody,
@@ -142,6 +145,7 @@ import {
   randomHex,
   redactString,
   resourceAttributes,
+  serializeFullIo,
   serializePayload,
   type SpanRecord,
   summarizeLangfuseTraces,
@@ -461,6 +465,8 @@ async function stackMark($: EngineInterface): Promise<StackMark> {
 
 async function activateProfile($: EngineInterface, profile: Profile): Promise<FoundryScope> {
   const next = normalizeScope((await storedScopes($))[profile.name], profile.name, profile.host)
+  // A remembered subagent prompt belongs to the profile it was given under: none crosses a switch.
+  subagentPrompts.clear()
   await $.env.set('FOUNDRY_PROFILE', profile.name)
   await $.store.set('defaultProfile', profile.name)
   await $.state.set(BRANCH, null)
@@ -619,7 +625,8 @@ async function xdgConfigHome($: EngineInterface): Promise<string> {
 // file (~/.claude/foundry/otel.env, which Claude cannot write) sourced in a
 // subprocess; keys and headers stay in the mod's memory and are never shown.
 // Tracing never changes a gate outcome and never blocks a turn.
-type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv }
+// fullIo is FOUNDRY_TRACE_FULL_IO as asked; each turn's export checks it again against that turn's tenancy (fullIoAllowed).
+type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv; fullIo: boolean }
 type TurnTrace = {
   traceId: string
   rootSpanId: string
@@ -629,6 +636,11 @@ type TurnTrace = {
   spans: SpanRecord[]
   touched: boolean
   dropped: number
+  // Full I/O of non-Foundry calls, by span id: redacted and bounded, kept off
+  // the spans and joined to them at export only when the turn passes the gate.
+  fullIo: Map<string, { input?: string; output?: string }>
+  // Whether the gate held when the turn started; a turn begun on a client profile gets no full I/O.
+  fullIoAtStart?: boolean
 }
 type GateNote = {
   outcome?: string
@@ -652,6 +664,12 @@ let lastExport: { traceId: string; status: string; atMs: number; error?: string 
 let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
 let guardStats = emptyGuardStats()
 const turnTraces = new Map<string, TurnTrace>()
+// For subagent turns under full I/O: the last prompt each subagent's run began
+// with (a continued turn starts with ""), with the profile it was given under,
+// kept only when the gate held then; and which subagents are the mod's own.
+const subagentPrompts = new Map<string, { text: string; profile: string }>()
+const foundryAgents = new Set<string>()
+const MAX_REMEMBERED_AGENTS = 200
 const ENV_FILE_TIMEOUT_MS = 10_000
 const MAX_SPANS = 200
 const STALE_TURN_MS = 3_600_000
@@ -703,6 +721,7 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     FOUNDRY_OTEL_REDACT_DOMAINS: read(await $.env.get('FOUNDRY_OTEL_REDACT_DOMAINS')),
     FOUNDRY_TRACE_ENV: read(await $.env.get('FOUNDRY_TRACE_ENV')),
     FOUNDRY_TRACE_SANDBOX_PROFILES: read(await $.env.get('FOUNDRY_TRACE_SANDBOX_PROFILES')),
+    FOUNDRY_TRACE_FULL_IO: read(await $.env.get('FOUNDRY_TRACE_FULL_IO')),
   }
   for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
   let source = 'environment'
@@ -717,10 +736,13 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     const path = `${home}/.claude/foundry/otel.env`
     const fromFile = await traceEnvFromFile($, path).catch(() => null)
     if (fromFile === null) return
-    // The tenancy keys keep the environment's value over the file's: the file must not relabel a client run.
-    const declared = { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES }
+    // The tenancy and full-I/O keys keep the environment's value over the file's: the file must not relabel a client run, nor turn on full I/O the environment turned off.
+    const declared = { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES, FOUNDRY_TRACE_FULL_IO: env.FOUNDRY_TRACE_FULL_IO }
+    // An operator's tool I/O opt-out in the environment holds too: the file cannot turn tool I/O back on.
+    const toolIoOff = { FOUNDRY_OTEL_TOOL_IO: env.FOUNDRY_OTEL_TOOL_IO, PALANTIR_AGENT_OTEL_TOOL_IO: env.PALANTIR_AGENT_OTEL_TOOL_IO }
     Object.assign(env, fromFile)
     for (const [key, value] of Object.entries(declared)) if (value !== undefined) env[key] = value
+    for (const [key, value] of Object.entries(toolIoOff)) if (value?.toLowerCase() === 'off') env[key] = value
     source = '~/.claude/foundry/otel.env'
   }
   const config = traceConfig(env)
@@ -735,19 +757,22 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     everyTurn: (env.FOUNDRY_OTEL ?? '').toLowerCase() === 'all',
     source,
     tenancyEnv: { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES },
+    // FOUNDRY_OTEL_TOOL_IO=off is the operator's opt-out of tool I/O: it wins over full I/O.
+    fullIo: config.toolIo && fullIoRequested(env),
   }
   $.ui.log(`foundry: tracing to ${config.host}`, { to: 'debug' })
-  tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
+  const fullIoNote = tracing.fullIo ? ', full I/O on sandbox and eval turns' : ''
+  tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${fullIoNote}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
 }
 
 function startTurn(key: string, prompt: string, nowMs: number, turnId?: string): TurnTrace {
   for (const [stale, turn] of turnTraces) if (stale !== 'main' && nowMs - turn.startMs > STALE_TURN_MS) turnTraces.delete(stale)
-  const turn: TurnTrace = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(turnId ? { turnId } : {}), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0 }
+  const turn: TurnTrace = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(turnId ? { turnId } : {}), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0, fullIo: new Map() }
   turnTraces.set(key, turn)
   return turn
 }
 
-function recordTool(key: string, tool: string, toolUseId: string | undefined, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number): void {
+function recordTool(key: string, tool: string, toolUseId: string | undefined, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number, fullIoNow = false): void {
   if (tracing === null) return
   const turn = turnTraces.get(key) ?? startTurn(key, '', startMs)
   turn.touched ||= note.foundry
@@ -783,6 +808,11 @@ function recordTool(key: string, tool: string, toolUseId: string | undefined, in
   if (span.attributes['orthanc.command']) {
     sessionStats.orthancCalls += 1
     if (span.error) sessionStats.orthancFailures += 1
+  }
+  // Captured only when the gate holds at the call, and joined at export only if it holds then too.
+  if (tracing.fullIo && fullIoNow) {
+    const io = fullToolIo({ foundry: note.foundry, input, ran, redact })
+    if (io) turn.fullIo.set(span.spanId, io)
   }
   turn.spans.push(span)
 }
@@ -827,23 +857,73 @@ function recordGuardCall(key: string, call: GuardCall): void {
   })
 }
 
-async function exportTurn($: EngineInterface, key: string, answer: string, usage: unknown, reason: string, endMs: number): Promise<void> {
-  const turn = turnTraces.get(key)
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_REMEMBERED_AGENTS) map.delete(map.keys().next().value!)
+}
+
+// The full-I/O gate against the profile active now (false when FOUNDRY_TRACE_FULL_IO is off), and that profile.
+async function fullIoGate($: EngineInterface): Promise<{ allowed: boolean; profile: string }> {
+  if (tracing === null || !tracing.fullIo) return { allowed: false, profile: 'unset' }
+  const env = tracing.tenancyEnv
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  const tenancy = classifyTrace(env, profile)
+  return { allowed: fullIoAllowed(true, tenancy), profile: tenancy.profile }
+}
+
+// A subagent's prompt, kept for its turns that start with "" or unheard; only
+// while the gate holds, so a prompt given on a client profile is never kept.
+function rememberPrompt(key: string, text: string, gate: { allowed: boolean; profile: string }): void {
+  if (key === 'main') return
+  if (!gate.allowed) subagentPrompts.delete(key)
+  else if (text !== '') remember(subagentPrompts, key, { text, profile: gate.profile })
+}
+
+async function noteTurnStart($: EngineInterface, key: string, text: string, nowMs: number, turnId?: string): Promise<void> {
+  const turn = startTurn(key, text, nowMs, turnId)
+  if (tracing === null || !tracing.fullIo) return
+  const gate = await fullIoGate($)
+  turn.fullIoAtStart = gate.allowed
+  rememberPrompt(key, text, gate)
+}
+
+type TurnEnd = { answer: string; usage: unknown; reason: string; endMs: number; turnId?: string; durationMs?: number }
+
+async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promise<void> {
+  const { answer, usage, reason, endMs } = end
+  let turn = turnTraces.get(key)
   turnTraces.delete(key)
+  // A subagent turn whose start no hook heard (held past its bound, or a fork)
+  // ends alone; under full I/O it is still a turn, its prompt the remembered one.
+  const late = turn === undefined && tracing !== null && tracing.fullIo && key !== 'main' && foundryAgents.has(key)
+  if (late) {
+    turn = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(end.turnId ? { turnId: end.turnId } : {}), startMs: endMs - Math.max(0, end.durationMs ?? 0), prompt: '', spans: [], touched: false, dropped: 0, fullIo: new Map() }
+  }
   // In FDE mode every turn is part of the engagement, so every turn is exported.
   const fde = await fdeState($).catch(() => null)
-  if (tracing === null || turn === undefined || !(turn.touched || tracing.everyTurn || fde !== null)) return
-  const sessionId = await $.session.id().catch(() => 'unknown')
-  const mode = await approvalMode($).catch(() => undefined)
+  if (tracing === null || turn === undefined) return
+  const exported = turn.touched || tracing.everyTurn || fde !== null
+  // Under full I/O the mod's own subagents' turns are exported even when they ran no Foundry call.
+  if (!exported && !(tracing.fullIo && key !== 'main' && foundryAgents.has(key))) return
   // Classified per turn against the profile active now: a mid-session switch to a client profile is client data from then on.
   const profile = await currentScope($)
     .then(scope => profileArg(scope) ?? null)
     .catch(() => null)
   const tenancy = classifyTrace(tracing.tenancyEnv, profile)
+  // The full-I/O gate, per turn and fail-closed: asked for AND training-eligible.
+  const fullIo = fullIoAllowed(tracing.fullIo, tenancy) && turn.fullIoAtStart !== false
+  const foundrySubagent = fullIo && key !== 'main' && foundryAgents.has(key)
+  // A late turn exists for full I/O alone: on a turn the gate refuses, it is dropped as before.
+  if ((late && !fullIo) || (!exported && !foundrySubagent)) return
+  const sessionId = await $.session.id().catch(() => 'unknown')
+  const mode = await approvalMode($).catch(() => undefined)
   const redact = activeRedactPatterns()
   const rootAttributes = buildTurnAttributes({
     key,
-    turnId: turn.turnId,
+    turnId: turn.turnId ?? end.turnId,
     sessionId,
     reason,
     spans: turn.spans,
@@ -855,6 +935,7 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     redact,
     tenancy,
     harnessVersion: PLUGIN_VERSION,
+    fullIo,
   })
   const root: SpanRecord = {
     spanId: turn.rootSpanId,
@@ -864,10 +945,26 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     attributes: rootAttributes,
     ...(reason === 'error' || reason === 'refusal' ? { error: reason } : {}),
   }
-  const prompt = serializePayload(turn.prompt || undefined, redact)
-  const output = serializePayload(answer || undefined, redact)
+  // A subagent's I/O under full I/O: its prompt (the run's, for a continued
+  // turn) and its answer, redacted and bounded like a tool's. Otherwise as ever.
+  const subagentIo = fullIo && key !== 'main'
+  // The remembered prompt only under the profile it was given under.
+  const remembered = subagentIo ? subagentPrompts.get(key) : undefined
+  const promptText = turn.prompt || (remembered !== undefined && remembered.profile === tenancy.profile ? remembered.text : '')
+  const serialize = subagentIo ? serializeFullIo : serializePayload
+  const prompt = serialize(promptText || undefined, redact)
+  const output = serialize(answer || undefined, redact)
   if (prompt) root.attributes['langfuse.observation.input'] = prompt
   if (output) root.attributes['langfuse.observation.output'] = output
+  // Non-Foundry calls' I/O joins its spans only past the gate; a client turn's is dropped here unsent.
+  if (fullIo) {
+    for (const span of turn.spans) {
+      const io = turn.fullIo.get(span.spanId)
+      if (io?.input) span.attributes['langfuse.observation.input'] = io.input
+      if (io?.output) span.attributes['langfuse.observation.output'] = io.output
+    }
+  }
+  turn.fullIo.clear()
   const spans = [root, ...turn.spans]
   // Langfuse reads the environment per observation; children carry the root's so none lands in 'default'.
   for (const span of turn.spans) span.attributes['langfuse.environment'] = tenancy.environment
@@ -2210,6 +2307,8 @@ export const register: Register = on => {
     if (refusedCommands.length > 0) $.ui.log(`foundry: commands refused: ${refusedCommands.join(', ')}`, { to: 'debug' })
     await startupScope($).catch(error => $.ui.log(`foundry: no stack selected (${String(error)})`, { to: 'debug' }))
     turnTraces.clear()
+    subagentPrompts.clear()
+    foundryAgents.clear()
     lastExport = null
     sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
     guardStats = emptyGuardStats()
@@ -2244,10 +2343,29 @@ export const register: Register = on => {
   on('classic.SubagentStart', async ($, e, next) => {
     const started = await next(e)
     if (!e.agent_type.startsWith('foundry:')) return started
+    foundryAgents.add(e.agent_id)
+    while (foundryAgents.size > MAX_REMEMBERED_AGENTS) foundryAgents.delete(foundryAgents.values().next().value!)
     const text = contextText(await currentScope($), await approvalMode($))
     const fde = await fdeState($)
     return { ...started, additionalContext: [...(started.additionalContext ?? []), text, ...(fde ? [fdeContext(fde)] : [])] }
   }).catch(($, e, next) => next(e))
+
+  // The task a foundry: subagent is spawned with: under full I/O, its first
+  // turn's prompt even when that turn's start reaches no hook. Observe only.
+  on('agent.spawn', async ($, e, next) => {
+    const spawned = await next(e)
+    try {
+      if (tracing !== null && tracing.fullIo && typeof spawned.agentId === 'string' && e.subagentType.startsWith('foundry:')) {
+        const agentId = spawned.agentId
+        foundryAgents.add(agentId)
+        while (foundryAgents.size > MAX_REMEMBERED_AGENTS) foundryAgents.delete(foundryAgents.values().next().value!)
+        rememberPrompt(agentId, e.prompt, await fullIoGate($))
+      }
+    } catch {
+      // Tracing never changes a spawn.
+    }
+    return spawned
+  })
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
@@ -2266,6 +2384,9 @@ export const register: Register = on => {
     const note: GateNote = { foundry: false }
     const startMs = Date.now()
     const ran = await guardedCall($, e, next, note)
+    const fullIoNow = await fullIoGate($)
+      .then(gate => gate.allowed)
+      .catch(() => false)
     try {
       const { tool: _tool, tool_use_id: toolUseId, agentId, requestMeta: _meta, consent: _consent, ...input } = e as unknown as Record<string, unknown>
       recordTool(
@@ -2277,6 +2398,7 @@ export const register: Register = on => {
         note,
         startMs,
         Date.now(),
+        fullIoNow,
       )
     } catch {
       // Tracing never changes what the call did.
@@ -2285,13 +2407,16 @@ export const register: Register = on => {
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'foundry: the Foundry guard failed; the call was not run.' }))
 
   on('turn.start', async ($, e, next) => {
-    if (tracing !== null) startTurn(e.agentId ?? 'main', e.text, Date.now(), e.turnId)
+    if (tracing !== null) await noteTurnStart($, e.agentId ?? 'main', e.text, Date.now(), e.turnId).catch(() => undefined)
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
-    if (tracing !== null) void exportTurn($, e.agentId ?? 'main', e.answer, completed.usage ?? e.usage, e.reason, Date.now()).catch(() => undefined)
+    if (tracing !== null) {
+      const end = { answer: e.answer, usage: completed.usage ?? e.usage, reason: e.reason, endMs: Date.now(), turnId: e.turnId, durationMs: e.durationMs }
+      void exportTurn($, e.agentId ?? 'main', end).catch(() => undefined)
+    }
     return completed
   })
 

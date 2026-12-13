@@ -23,6 +23,7 @@ export const TRACE_ENV_KEYS: readonly string[] = [
   'FOUNDRY_OTEL_REDACT_DOMAINS',
   'FOUNDRY_TRACE_ENV',
   'FOUNDRY_TRACE_SANDBOX_PROFILES',
+  'FOUNDRY_TRACE_FULL_IO',
 ]
 
 /**
@@ -170,6 +171,21 @@ export function classifyTrace(env: TraceEnv, profile: string | null | undefined)
     return { environment: 'zap-sandbox', profile: shown, tenantClass: 'internal-sandbox', trainingEligible: true }
   }
   return { ...CLIENT_TENANCY, profile: shown }
+}
+
+/** FOUNDRY_TRACE_FULL_IO: on for 1, true or on (any case); anything else, unset included, is off. */
+export function fullIoRequested(env: TraceEnv): boolean {
+  return ['1', 'true', 'on'].includes(env.FOUNDRY_TRACE_FULL_IO?.trim().toLowerCase() ?? '')
+}
+
+/**
+ * The full-I/O gate, fail-closed: on only when the operator asked for it AND
+ * the turn is training-eligible (zap-sandbox or eval). A client-prod or
+ * unclassified turn never gets full I/O, whatever FOUNDRY_TRACE_FULL_IO says.
+ */
+export function fullIoAllowed(requested: boolean, tenancy: TraceTenancy | undefined): boolean {
+  if (requested !== true || tenancy === undefined) return false
+  return tenancy.trainingEligible === true && (tenancy.environment === 'zap-sandbox' || tenancy.environment === 'eval')
 }
 
 /** The Langfuse public API base for a trace URL that ends in /api/public/otel/v1/traces; null for other collectors. */
@@ -322,6 +338,65 @@ export function redactString(value: string, extra: readonly RegExp[] = []): stri
 }
 
 const cap = (value: string) => (value.length > FIELD_MAX_CHARS ? `${value.slice(0, FIELD_MAX_CHARS)}[TRUNCATED]` : value)
+
+/** The bound on one full-I/O payload (FOUNDRY_TRACE_FULL_IO): 32 KiB of UTF-8, the marker included. */
+export const FULL_IO_MAX_BYTES = 32 * 1024
+const TRUNCATED_MARKER = '[TRUNCATED]'
+
+function utf8Length(code: number): number {
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+}
+
+/** At most `maxBytes` of UTF-8, cut on a code point and marked; for text already redacted. */
+export function capBytes(value: string, maxBytes: number): string {
+  let total = 0
+  for (const char of value) {
+    total += utf8Length(char.codePointAt(0)!)
+    if (total > maxBytes) break
+  }
+  if (total <= maxBytes) return value
+  const budget = maxBytes - TRUNCATED_MARKER.length
+  let used = 0
+  let out = ''
+  for (const char of value) {
+    const size = utf8Length(char.codePointAt(0)!)
+    if (used + size > budget) break
+    used += size
+    out += char
+  }
+  return out + TRUNCATED_MARKER
+}
+
+/**
+ * Full-I/O JSON for one attribute: serializePayload's redaction (keys,
+ * patterns, URLs, hosts) runs on the whole value first, then the 32 KiB
+ * bound, so a secret can never straddle the cut.
+ */
+export function serializeFullIo(value: unknown, extra: readonly RegExp[] = []): string | undefined {
+  const redacted = serializePayload(value, extra)
+  return redacted === undefined ? undefined : capBytes(redacted, FULL_IO_MAX_BYTES)
+}
+
+/** What a tool call answered, as a span shows it: the refusal, else its text or result. */
+export function toolOutput(ran: unknown): unknown {
+  const result = isRecord(ran) ? ran : {}
+  return typeof result.deny === 'string' ? result.deny : (result.text ?? result.result)
+}
+
+/**
+ * The input and output a non-Foundry tool call (Read, Write, Edit, Bash, any
+ * other) adds under FOUNDRY_TRACE_FULL_IO: redacted, then bounded. It is held
+ * apart from the span and joined to it only at export, when fullIoAllowed holds
+ * for the turn; a Foundry call returns nothing here (its I/O is the span's own).
+ */
+export function fullToolIo(params: { foundry: boolean; input: unknown; ran: unknown; redact?: readonly RegExp[] }): { input?: string; output?: string } | undefined {
+  if (params.foundry) return undefined
+  const extra = params.redact ?? []
+  const input = serializeFullIo(params.input, extra)
+  const output = serializeFullIo(toolOutput(params.ran), extra)
+  if (input === undefined && output === undefined) return undefined
+  return { ...(input !== undefined ? { input } : {}), ...(output !== undefined ? { output } : {}) }
+}
 
 /** Redacted, capped JSON for one attribute; undefined when the value cannot be serialized. */
 export function serializePayload(value: unknown, extra: readonly RegExp[] = []): string | undefined {
@@ -959,7 +1034,7 @@ export function buildToolSpan(params: ToolSpanInput): SpanRecord {
   const extra = params.redact ?? []
   const result = isRecord(params.ran) ? params.ran : {}
   const denied = typeof result.deny === 'string' ? result.deny : undefined
-  const output = denied ?? result.text ?? result.result
+  const output = toolOutput(params.ran)
   const inputRecord = isRecord(params.input) ? params.input : {}
   const invocation = extractOrthancInvocation(params.tool, inputRecord, {
     command: params.command,
@@ -1087,6 +1162,8 @@ export type TurnSummaryParams = {
   /** From classifyTrace; when absent the root is stamped fail-closed (client-prod, not training-eligible). */
   tenancy?: TraceTenancy
   harnessVersion: string
+  /** FOUNDRY_TRACE_FULL_IO as asked; stamped true only when the tenancy allows it too. */
+  fullIo?: boolean
 }
 
 export function buildTurnAttributes(params: TurnSummaryParams): Record<string, string | number | boolean | string[]> {
@@ -1162,6 +1239,7 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
   attributes['foundry.tenant_class'] = tenancy.tenantClass
   attributes['foundry.training_eligible'] = trainingEligible
   attributes['foundry.harness_version'] = params.harnessVersion
+  attributes['foundry.full_io'] = trainingEligible && fullIoAllowed(params.fullIo === true, tenancy)
 
   return attributes
 }
