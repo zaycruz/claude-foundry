@@ -33,10 +33,21 @@
 // 19. Subagent turns lose their I/O: a continued turn (text "") or a turn whose
 //     start no hook heard exports no prompt; a foundry: subagent that ran no
 //     Foundry call is never exported; the answer is missing.
+// 20. Per-step generations (FOUNDRY_TRACE_STEP_GENERATIONS / FOUNDRY_TRACE_FULL_IO)
+//     leak the session transcript: read on a client-prod or unclassified turn,
+//     on a turn begun on a client profile, against FOUNDRY_OTEL_TOOL_IO=off or
+//     turned on by otel.env against the environment; a message or thinking block
+//     cut before it is redacted (half a secret at the cut) or longer than 32 KiB;
+//     a thinking signature or an image's bytes copied; an earlier turn's lines
+//     (a client turn's above all) read again for a later one; a path built from
+//     an unsafe session id. Or they break the trace: a missing, unreadable,
+//     malformed or shrunk transcript drops the usage-only `model` span instead
+//     of falling back to it, or steps are split or merged wrongly.
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 import {
+  type SpanRecord,
   base64,
   buildToolSpan,
   buildTurnAttributes,
@@ -58,6 +69,13 @@ import {
   parseEnvFile,
   parseOtlpHeaders,
   sandboxProfiles,
+  buildGenerationSpans,
+  completeLines,
+  MAX_GENERATIONS,
+  parseTranscriptSteps,
+  redactParts,
+  stepGenerationsRequested,
+  transcriptPath,
   TRACE_ENV_KEYS,
   randomHex,
   redactArgs,
@@ -545,7 +563,17 @@ type HarnessOptions = {
   profile?: string
   /** What a tool call answers, by tool; `{ result: 'ok' }` when absent. */
   toolResult?: (tool: string) => unknown
+  /** The session transcript at TRANSCRIPT_PATH, as it stands when read; undefined: absent. `unreadable`: it stats, its read rejects. */
+  transcript?: () => string | undefined
+  unreadable?: boolean
+  /** Every transcript read, as { offset, length }. */
+  transcriptReads?: Array<{ offset?: number; length?: number }>
+  /** When it answers true, a stat of the transcript rejects (EIO) though the file is there. */
+  statFails?: () => boolean
 }
+
+// HOME /home/tester, cwd /tmp, session sess-e2e-1, as the harness answers them.
+const TRANSCRIPT_PATH = '/home/tester/.claude/projects/-tmp/sess-e2e-1.jsonl'
 
 function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
   const fetches: { url: string; method: string; headers: Record<string, string>; body?: string }[] = []
@@ -595,9 +623,24 @@ function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
     store.set(e.key, e.value)
     return { value: undefined }
   })
-  on('fs.stat', () => ({ value: { kind: 'other', size: 0, mtimeMs: 0, isLink: false } as never }))
+  on('fs.exists', (_$, e) => ({ value: e.path === TRANSCRIPT_PATH && options.transcript?.() !== undefined }) as never)
+  on('fs.stat', (_$, e) => {
+    if (e.path === TRANSCRIPT_PATH && options.statFails?.()) throw new Error(`EIO: ${e.path}`)
+    const text = e.path === TRANSCRIPT_PATH ? options.transcript?.() : undefined
+    if (text !== undefined) return { value: { kind: 'file', size: new TextEncoder().encode(text).length, mtimeMs: 0, isLink: false } as never }
+    if (e.path === TRANSCRIPT_PATH) throw new Error(`ENOENT: ${e.path}`)
+    return { value: { kind: 'other', size: 0, mtimeMs: 0, isLink: false } as never }
+  })
   on('fs.read', (_$, e) => {
     if (options.otelEnvFile !== undefined && e.path === '/home/tester/.claude/foundry/otel.env') return { value: options.otelEnvFile } as never
+    const text = e.path === TRANSCRIPT_PATH ? options.transcript?.() : undefined
+    if (text !== undefined) {
+      options.transcriptReads?.push({ offset: e.offset, length: e.length })
+      if (options.unreadable) throw new Error(`EACCES: ${e.path}`)
+      const bytes = new TextEncoder().encode(text)
+      const start = e.offset ?? 0
+      return { value: new TextDecoder().decode(bytes.slice(start, e.length === undefined ? undefined : start + e.length)) } as never
+    }
     throw new Error(`ENOENT: ${e.path}`)
   })
   on('ui.log', () => ({ value: undefined }))
@@ -1202,4 +1245,530 @@ test('E2E full I/O: FOUNDRY_OTEL_TOOL_IO=off in the environment holds against ot
   const result = await fullIoTurn($, on, { env: { HOME: '/home/tester', FOUNDRY_OTEL_TOOL_IO: 'off' }, otelEnvFile })
   expect(result.root['langfuse.environment']).toBe('eval')
   expectNoFullIo(result)
+})
+
+// ---------- Per-step generations from the session transcript ----------
+
+const iso = (ms: number) => new Date(ms).toISOString()
+const jsonl = (...entries: unknown[]) => entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
+const STEP_USAGE = (input: number, output: number) => ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 7, cache_creation_input_tokens: 3 })
+const userLine = (content: unknown, ms: number, extra: Record<string, unknown> = {}) => ({ type: 'user', isSidechain: false, timestamp: iso(ms), message: { role: 'user', content }, ...extra })
+const assistantLine = (id: string, block: unknown, ms: number, usage = STEP_USAGE(10, 20), stop: string | null = null, model = 'claude-opus-5-5', extra: Record<string, unknown> = {}) => ({
+  type: 'assistant',
+  isSidechain: false,
+  timestamp: iso(ms),
+  requestId: `req_${id}`,
+  message: { model, id, type: 'message', role: 'assistant', content: [block], stop_reason: stop, usage },
+  ...extra,
+})
+
+// One synthetic turn: the prompt, a step that thinks and calls Bash, its result
+// with an image, a step that answers; and the lines a step must never take in.
+function syntheticTurn(t0: number, tag = 'one'): string {
+  return jsonl(
+    { type: 'file-history-snapshot', snapshot: {} },
+    userLine(`inspect ${tag} for ops@example.com ${FAKE_RID}`, t0),
+    { type: 'attachment', attachment: { type: 'file', content: 'ATTACHMENT-NOT-A-MESSAGE' } },
+    assistantLine(`msg_${tag}_1`, { type: 'thinking', thinking: `plan: token=${FAKE_GH} at 10.0.0.5`, signature: 'SIGNATURE-NEVER-LEAVES' }, t0 + 10),
+    assistantLine(`msg_${tag}_1`, { type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: `curl -H "Authorization: Bearer ${FAKE_GH}" https://x.example.com`, password: 'hunter2hunter2' } }, t0 + 20, STEP_USAGE(100, 50), 'tool_use'),
+    userLine([{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: `deployed ${FAKE_AWS}` }, { type: 'image', source: { type: 'base64', data: 'IMAGEBYTES-NEVER-LEAVE' } }] }], t0 + 30),
+    userLine('meta line', t0 + 31, { isMeta: true }),
+    assistantLine('msg_side', { type: 'text', text: 'SIDECHAIN-NEVER-A-STEP' }, t0 + 32, STEP_USAGE(1, 1), 'end_turn', 'claude-opus-5-5', { isSidechain: true }),
+    assistantLine('msg_synth', { type: 'text', text: 'SYNTHETIC-NEVER-A-STEP' }, t0 + 33, STEP_USAGE(0, 0), 'end_turn', '<synthetic>'),
+    assistantLine(`msg_${tag}_2`, { type: 'text', text: `done ${tag}: all clear` }, t0 + 40, STEP_USAGE(200, 30), 'end_turn'),
+  )
+}
+
+test('step generations: asked for by FOUNDRY_TRACE_STEP_GENERATIONS or FOUNDRY_TRACE_FULL_IO, read from the environment by name', async () => {
+  expect(stepGenerationsRequested({})).toBe(false)
+  for (const value of ['1', 'true', 'ON']) {
+    expect(stepGenerationsRequested({ FOUNDRY_TRACE_STEP_GENERATIONS: value })).toBe(true)
+    expect(stepGenerationsRequested({ FOUNDRY_TRACE_FULL_IO: value })).toBe(true)
+  }
+  for (const value of ['0', 'false', 'off', 'yes', '']) expect(stepGenerationsRequested({ FOUNDRY_TRACE_STEP_GENERATIONS: value })).toBe(false)
+  expect(TRACE_ENV_KEYS).toContain('FOUNDRY_TRACE_STEP_GENERATIONS')
+  expect(parseEnvFile('FOUNDRY_TRACE_STEP_GENERATIONS=1').env.FOUNDRY_TRACE_STEP_GENERATIONS).toBe('1')
+})
+
+test('transcript path: named as Claude Code names it, refused where it cannot be named safely', async () => {
+  expect(transcriptPath('/home/a', '/home/a/my repo/x.y', 'abc-123_DEF')).toBe('/home/a/.claude/projects/-home-a-my-repo-x-y/abc-123_DEF.jsonl')
+  expect(transcriptPath('/home/a/', '/tmp', 's')).toBe('/home/a/.claude/projects/-tmp/s.jsonl')
+  for (const id of ['../../etc/passwd', 'a/b', '', 'a.b', 'unknown id']) expect(transcriptPath('/home/a', '/tmp', id)).toBe(null)
+  expect(transcriptPath('', '/tmp', 's')).toBe(null)
+  expect(transcriptPath('relative', '/tmp', 's')).toBe(null)
+  expect(transcriptPath('/home/a', 'relative', 's')).toBe(null)
+  expect(transcriptPath('/home/a', `/${'d'.repeat(250)}`, 's')).toBe(null)
+})
+
+test('transcript lines: only complete lines are taken, counted in UTF-8 bytes', async () => {
+  expect(completeLines('{"a":1}\n{"b":')).toEqual({ text: '{"a":1}\n', bytes: 8 })
+  expect(completeLines('{"é":"😀"}\n')).toEqual({ text: '{"é":"😀"}\n', bytes: new TextEncoder().encode('{"é":"😀"}\n').length })
+  expect(completeLines('no newline yet')).toEqual({ text: '', bytes: 0 })
+})
+
+test('transcript steps: one per model call, input since the step before, usage and thinking; meta, sidechain and synthetic lines skipped', async () => {
+  const t0 = Date.parse('2026-12-01T00:00:00Z')
+  const { steps, malformed } = parseTranscriptSteps(syntheticTurn(t0))
+  expect(malformed).toBe(false)
+  expect(steps.map(step => step.messageId)).toEqual(['msg_one_1', 'msg_one_2'])
+  const [first, second] = steps as [NonNullable<(typeof steps)[0]>, NonNullable<(typeof steps)[0]>]
+  expect(first.model).toBe('claude-opus-5-5')
+  expect(first.input).toHaveLength(1)
+  expect(first.input[0]!.parts[0]).toEqual({ type: 'text', content: `inspect one for ops@example.com ${FAKE_RID}` })
+  expect(first.output.map(part => part.type)).toEqual(['reasoning', 'tool_call'])
+  expect(first.thinking).toEqual([`plan: token=${FAKE_GH} at 10.0.0.5`])
+  expect(first.stopReason).toBe('tool_use')
+  expect(first.usage).toEqual({ input: 100, output: 50, cacheRead: 7, cacheCreation: 3 })
+  expect(first.startMs).toBe(t0)
+  expect(first.endMs).toBe(t0 + 20)
+  expect(second.input).toHaveLength(1)
+  // An image in a tool result is named, its bytes left behind.
+  expect(second.input[0]!.parts).toEqual([{ type: 'tool_call_response', id: 'toolu_1', response: [`deployed ${FAKE_AWS}`, '[image]'] }])
+  expect(parseTranscriptSteps(jsonl(userLine([{ type: 'image', source: { data: 'IMAGEBYTES' } }], t0), assistantLine('m', { type: 'text', text: 'ok' }, t0))).steps[0]!.input).toEqual([{ role: 'user', parts: [{ type: 'blob', modality: 'image' }] }])
+  expect(second.output).toEqual([{ type: 'text', content: 'done one: all clear' }])
+  expect(second.startMs).toBe(t0 + 30)
+  const text = JSON.stringify(steps)
+  for (const never of ['SIGNATURE-NEVER-LEAVES', 'IMAGEBYTES-NEVER-LEAVE', 'SIDECHAIN-NEVER-A-STEP', 'SYNTHETIC-NEVER-A-STEP', 'meta line', 'ATTACHMENT-NOT-A-MESSAGE']) expect(text).not.toContain(never)
+  // A line that is not a JSON object fails the whole delta.
+  expect(parseTranscriptSteps(`${syntheticTurn(t0)}{"type":"assistant", broken\n`)).toEqual({ steps: [], malformed: true })
+  expect(parseTranscriptSteps('[1,2]\n').malformed).toBe(true)
+  // Structural fields are copied only in the API's shape: anything else is no model, or a plain marker.
+  const odd = parseTranscriptSteps(
+    jsonl(
+      userLine([{ type: 'tool_result', tool_use_id: 'ops@example.com', content: [{ type: 'x y ops@example.com' }] }, { type: 'odd ops@example.com' }], t0),
+      assistantLine('msg ops@example.com', { type: 'text', text: 'hi' }, t0, STEP_USAGE(1, 1), 'end ops@example.com', 'model@ops.example.com'),
+      assistantLine('m2', { type: 'text', text: 'hi' }, t0, STEP_USAGE(1, 1), 'stop ops@example.com'),
+    ),
+  )
+  expect(odd.steps.map(step => step.messageId)).toEqual(['line-0', 'm2'])
+  expect(odd.steps[0]!.model).toBe('unnamed-model')
+  expect(parseTranscriptSteps(jsonl(assistantLine('v', { type: 'text', text: 'x' }, t0, STEP_USAGE(1, 1), 'end_turn', 'claude-opus-5-5@20261201'))).steps[0]!.model).toBe('claude-opus-5-5@20261201')
+  expect(odd.steps[1]!.stopReason).toBe(undefined)
+  expect(JSON.stringify(odd.steps)).not.toContain('ops@example.com')
+  expect(parseTranscriptSteps('\n\n')).toEqual({ steps: [], malformed: false })
+})
+
+test('generation spans: Langfuse generation attributes, every message and thinking block redacted in full before the 32 KiB bound', async () => {
+  const t0 = Date.parse('2026-12-01T00:00:00Z')
+  const { steps } = parseTranscriptSteps(syntheticTurn(t0))
+  const { spans, dropped } = buildGenerationSpans({ steps, parentSpanId: 'a'.repeat(16), environment: 'zap-sandbox', turnStartMs: t0 - 5, turnEndMs: t0 + 100, redact: [/custom-stack\.example\.net/g] })
+  expect(dropped).toBe(0)
+  expect(spans).toHaveLength(2)
+  const [first, second] = spans as [SpanRecord, SpanRecord]
+  expect(first.parentSpanId).toBe('a'.repeat(16))
+  expect(first.name).toBe('model step 1')
+  expect(first.startMs).toBe(t0)
+  expect(first.endMs).toBe(t0 + 20)
+  expect(first.attributes['langfuse.observation.type']).toBe('generation')
+  expect(first.attributes['langfuse.environment']).toBe('zap-sandbox')
+  expect(first.attributes['gen_ai.request.model']).toBe('claude-opus-5-5')
+  expect(first.attributes['langfuse.observation.model.name']).toBe('claude-opus-5-5')
+  expect(JSON.parse(String(first.attributes['langfuse.observation.usage_details']))).toEqual({ input: 100, output: 50, cache_read_input_tokens: 7, cache_creation_input_tokens: 3 })
+  expect(first.attributes['gen_ai.response.finish_reasons']).toEqual(['tool_use'])
+  expect(first.attributes['langfuse.observation.input']).toBe(first.attributes['gen_ai.input.messages'])
+  expect(first.attributes['langfuse.observation.output']).toBe(first.attributes['gen_ai.output.messages'])
+  const input = JSON.parse(String(first.attributes['gen_ai.input.messages']))
+  expect(input[0].role).toBe('user')
+  expect(input[0].parts[0].content).toContain('inspect one for')
+  const output = JSON.parse(String(first.attributes['gen_ai.output.messages']))
+  expect(output[0].role).toBe('assistant')
+  expect(output[0].finish_reason).toBe('tool_use')
+  expect(output[0].parts[1].name).toBe('Bash')
+  expect(output[0].parts[1].arguments.password).toBe('[REDACTED]')
+  expect(String(first.attributes['foundry.generation.thinking'])).toContain('plan:')
+  expect(second.attributes['foundry.generation.thinking']).toBe(undefined)
+  expect(String(second.attributes['gen_ai.output.messages'])).toContain('done one: all clear')
+  const all = JSON.stringify(spans)
+  for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, 'ops@example.com', '10.0.0.5', 'hunter2hunter2', 'SIGNATURE-NEVER-LEAVES', 'IMAGEBYTES-NEVER-LEAVE']) expect(all).not.toContain(leak)
+
+  // A secret at every offset around the bound: redaction ran first, so no half of one is left at the cut.
+  const filler = (`xxxxxxx${FAKE_GH} `).repeat(3000)
+  const big = parseTranscriptSteps(
+    jsonl(
+      userLine([{ type: 'tool_result', tool_use_id: 't', content: filler }], t0),
+      assistantLine('msg_big', { type: 'thinking', thinking: filler, signature: 's' }, t0 + 1),
+      assistantLine('msg_big', { type: 'text', text: filler }, t0 + 2, STEP_USAGE(1, 1), 'end_turn'),
+    ),
+  ).steps
+  const bounded = buildGenerationSpans({ steps: big, parentSpanId: 'b'.repeat(16), environment: 'eval', turnStartMs: t0, turnEndMs: t0 + 10 }).spans[0]!
+  for (const key of ['gen_ai.input.messages', 'gen_ai.output.messages', 'langfuse.observation.input', 'langfuse.observation.output', 'foundry.generation.thinking']) {
+    const value = String(bounded.attributes[key])
+    expect(new TextEncoder().encode(value).length).toBeLessThanOrEqual(FULL_IO_MAX_BYTES)
+    expect(value.endsWith('[TRUNCATED]')).toBe(true)
+    expect(value).not.toContain('ghp_')
+    expect(value).toContain('[REDACTED]')
+  }
+})
+
+test('generation spans: the turn prompt stands in for a prompt line before the offset, times are clamped, steps past the cap are counted', async () => {
+  const t0 = Date.parse('2026-12-01T00:00:00Z')
+  const steps = parseTranscriptSteps(jsonl(assistantLine('m1', { type: 'text', text: 'hi' }, t0 - 60_000, STEP_USAGE(1, 1), 'end_turn'))).steps
+  const span = buildGenerationSpans({ steps, parentSpanId: 'c'.repeat(16), environment: 'eval', turnStartMs: t0, turnEndMs: t0 + 10, prompt: 'mail ops@example.com' }).spans[0]!
+  expect(span.startMs).toBe(t0)
+  expect(span.endMs).toBe(t0)
+  const input = JSON.parse(String(span.attributes['gen_ai.input.messages']))
+  expect(input).toEqual([{ role: 'user', parts: [{ type: 'text', content: 'mail [REDACTED]' }] }])
+  const many = parseTranscriptSteps(jsonl(...Array.from({ length: MAX_GENERATIONS + 5 }, (_, index) => assistantLine(`m${index}`, { type: 'text', text: 'x' }, t0, STEP_USAGE(1, 1), 'tool_use')))).steps
+  const capped = buildGenerationSpans({ steps: many, parentSpanId: 'c'.repeat(16), environment: 'eval', turnStartMs: t0, turnEndMs: t0 + 10 })
+  expect(capped.spans).toHaveLength(MAX_GENERATIONS)
+  expect(capped.dropped).toBe(5)
+  expect(redactParts([{ type: 'blob', modality: 'image' }])).toEqual([{ type: 'blob', modality: 'image' }])
+})
+
+// E2E: main turns with a Foundry call (so they export), the transcript growing under them.
+type StepHarness = { env: Record<string, string>; otelEnvFile?: string; transcript?: 'absent' | 'malformed' | 'unreadable'; turns?: number }
+
+async function stepTurns($: TestEngine, on: On, options: StepHarness) {
+  let text = ''
+  const transcriptReads: Array<{ offset?: number; length?: number }> = []
+  const { fetches, clock } = setupTelemetryHarness(on, {
+    env: options.env,
+    otelEnvFile: options.otelEnvFile,
+    transcript: () => (options.transcript === 'absent' ? undefined : text),
+    unreadable: options.transcript === 'unreadable',
+    transcriptReads,
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  // History from before tracing looked: never read.
+  text += syntheticTurn(Date.now() - 60_000, 'history')
+  const tags = ['one', 'two', 'three'].slice(0, options.turns ?? 1)
+  for (const tag of tags) {
+    await $.turn.start({ text: `inspect ${tag}`, turnId: `turn-${tag}` })
+    text += options.transcript === 'malformed' ? `${syntheticTurn(Date.now(), tag)}not json at all\n` : syntheticTurn(Date.now(), tag)
+    await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+    await $.turn.complete({ reason: 'answer', answer: `done ${tag}`, turnId: `turn-${tag}`, usage: { model: 'claude-opus-5-5', input_tokens: 300, output_tokens: 80 } } as never)
+    await clock.settle()
+  }
+  const posts = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+  const turns = posts.map(post => {
+    const spans = JSON.parse(post.body!).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+    const attrs = (span: OtlpSpan): Record<string, unknown> => Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.boolValue ?? a.value.intValue ?? a.value.arrayValue]))
+    const root = spans.find(span => span.name === 'claude-foundry turn')!
+    return {
+      body: post.body!,
+      root: attrs(root),
+      rootSpanId: (root as unknown as { spanId: string }).spanId,
+      generations: spans.filter(span => span.name.startsWith('model step')).map((span): Record<string, unknown> => ({ ...attrs(span), parent: (span as unknown as { parentSpanId: string }).parentSpanId })),
+      model: spans.filter(span => span.name === 'model').map(attrs),
+    }
+  })
+  return { turns, transcriptReads }
+}
+
+const SANDBOX_ENV = { ...LANGFUSE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+
+function expectSteps(turn: Awaited<ReturnType<typeof stepTurns>>['turns'][number], tag: string) {
+  expect(turn.model).toHaveLength(0)
+  expect(turn.root['foundry.generation.count']).toBe(2)
+  expect(turn.generations).toHaveLength(2)
+  for (const generation of turn.generations) {
+    expect(generation.parent).toBe(turn.rootSpanId)
+    expect(generation['langfuse.observation.type']).toBe('generation')
+    expect(generation['gen_ai.request.model']).toBe('claude-opus-5-5')
+    expect(generation['langfuse.environment']).toBe(turn.root['langfuse.environment'])
+  }
+  expect(String(turn.generations[0]!['gen_ai.input.messages'])).toContain(`inspect ${tag} for`)
+  expect(String(turn.generations[0]!['foundry.generation.thinking'])).toContain('plan:')
+  expect(String(turn.generations[1]!['gen_ai.output.messages'])).toContain(`done ${tag}: all clear`)
+  for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, 'ops@example.com', '10.0.0.5', 'hunter2hunter2', 'SIGNATURE-NEVER-LEAVES', 'IMAGEBYTES-NEVER-LEAVE', 'SIDECHAIN-NEVER-A-STEP', 'SYNTHETIC-NEVER-A-STEP', 'inspect history', 'done history', 'pk-lf-test', 'sk-lf-test']) {
+    expect(turn.body).not.toContain(leak)
+  }
+}
+
+function expectUsageOnly(turn: Awaited<ReturnType<typeof stepTurns>>['turns'][number]) {
+  expect(turn.generations).toHaveLength(0)
+  expect(turn.root['foundry.generation.count']).toBe(undefined)
+  expect(turn.model).toHaveLength(1)
+  expect(turn.model[0]!['gen_ai.request.model']).toBe('claude-opus-5-5')
+  expect(JSON.parse(String(turn.model[0]!['langfuse.observation.usage_details'])).input).toBe(300)
+  expect(turn.body).not.toContain('all clear')
+  expect(turn.body).not.toContain('plan:')
+}
+
+test('E2E step generations: FOUNDRY_TRACE_FULL_IO=1 on a sandbox turn sends one generation per model call, in place of the usage-only span', async ($, on) => {
+  const { turns } = await stepTurns($, on, { env: { ...SANDBOX_ENV, FOUNDRY_TRACE_FULL_IO: '1' } })
+  expect(turns).toHaveLength(1)
+  expect(turns[0]!.root['foundry.training_eligible']).toBe(true)
+  expectSteps(turns[0]!, 'one')
+})
+
+test('E2E step generations: FOUNDRY_TRACE_STEP_GENERATIONS=1 alone on an eval run sends steps, and no tool full I/O', async ($, on) => {
+  const { turns } = await stepTurns($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_TRACE_STEP_GENERATIONS: '1' } })
+  expectSteps(turns[0]!, 'one')
+  expect(turns[0]!.root['foundry.full_io']).toBe(false)
+})
+
+test('E2E step generations: each turn reads only its own lines, from the session offset on', async ($, on) => {
+  const { turns, transcriptReads } = await stepTurns($, on, { env: { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1' }, turns: 3 })
+  expect(turns).toHaveLength(3)
+  expectSteps(turns[0]!, 'one')
+  expectSteps(turns[1]!, 'two')
+  expectSteps(turns[2]!, 'three')
+  for (const [index, other] of [['two', 'three'], ['one', 'three'], ['one', 'two']].entries()) {
+    for (const tag of other!) expect(turns[index]!.body).not.toContain(`done ${tag}: all clear`)
+  }
+  expect(transcriptReads).toHaveLength(3)
+  expect(transcriptReads[0]!.offset).toBeGreaterThan(0)
+  expect(transcriptReads[1]!.offset).toBe(transcriptReads[0]!.offset! + transcriptReads[0]!.length!)
+})
+
+async function expectNoSteps($: TestEngine, on: On, env: Record<string, string>, eligible: boolean) {
+  const { turns, transcriptReads } = await stepTurns($, on, { env })
+  expect(turns[0]!.root['foundry.training_eligible']).toBe(eligible)
+  expectUsageOnly(turns[0]!)
+  expect(transcriptReads).toHaveLength(0)
+}
+
+test('E2E step generations: hard off for an unclassified (client-prod) run, both flags on; the transcript is never read', async ($, on) => {
+  await expectNoSteps($, on, { ...LANGFUSE_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_FULL_IO: '1' }, false)
+})
+
+test('E2E step generations: FOUNDRY_TRACE_ENV=client-prod beats the allowlist and the flag', async ($, on) => {
+  await expectNoSteps($, on, { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_ENV: 'client-prod' }, false)
+})
+
+test('E2E step generations: FOUNDRY_TRACE_ENV=zap-sandbox on an unlisted profile stays off', async ($, on) => {
+  await expectNoSteps($, on, { ...LANGFUSE_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_ENV: 'zap-sandbox', FOUNDRY_TRACE_SANDBOX_PROFILES: 'other' }, false)
+})
+
+test('E2E step generations: off by default on a sandbox turn', async ($, on) => {
+  await expectNoSteps($, on, SANDBOX_ENV, true)
+})
+
+test('E2E step generations: FOUNDRY_OTEL_TOOL_IO=off wins over the flag', async ($, on) => {
+  await expectNoSteps($, on, { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_OTEL_TOOL_IO: 'off' }, true)
+})
+
+test('E2E step generations: otel.env cannot turn them on against the environment', async ($, on) => {
+  const otelEnvFile = ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces', 'FOUNDRY_TRACE_STEP_GENERATIONS=1', 'FOUNDRY_TRACE_SANDBOX_PROFILES=acme'].join('\n')
+  const off = await stepTurns($, on, { env: { HOME: '/home/tester', FOUNDRY_TRACE_STEP_GENERATIONS: '0' }, otelEnvFile })
+  expectUsageOnly(off.turns[0]!)
+  expect(off.transcriptReads).toHaveLength(0)
+})
+
+test('E2E step generations: otel.env turns them on when the environment says nothing', async ($, on) => {
+  const otelEnvFile = ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces', 'FOUNDRY_TRACE_STEP_GENERATIONS=1', 'FOUNDRY_TRACE_SANDBOX_PROFILES=acme'].join('\n')
+  const { turns } = await stepTurns($, on, { env: { HOME: '/home/tester' }, otelEnvFile })
+  expectSteps(turns[0]!, 'one')
+})
+
+test('E2E step generations: an absent transcript falls back to the usage-only span', async ($, on) => {
+  const { turns } = await stepTurns($, on, { env: { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1' }, transcript: 'absent' })
+  expectUsageOnly(turns[0]!)
+})
+
+test('E2E step generations: an unreadable transcript falls back to the usage-only span', async ($, on) => {
+  const { turns, transcriptReads } = await stepTurns($, on, { env: { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1' }, transcript: 'unreadable' })
+  expect(transcriptReads).toHaveLength(1)
+  expectUsageOnly(turns[0]!)
+})
+
+test('E2E step generations: a malformed transcript falls back to the usage-only span and sends none of it', async ($, on) => {
+  const { turns } = await stepTurns($, on, { env: { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1' }, transcript: 'malformed' })
+  expectUsageOnly(turns[0]!)
+  expect(turns[0]!.body).not.toContain('not json')
+})
+
+test('E2E step generations: a turn begun on a client profile sends no steps, and its lines never reach a later sandbox turn', async ($, on) => {
+  let text = ''
+  const transcriptReads: Array<{ offset?: number; length?: number }> = []
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, profile: 'client-one', otherProfiles: ['acme'], transcript: () => text, transcriptReads })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  // Turn 1 starts on the client profile; the operator switches to the sandbox before it ends.
+  // (The root's own prompt is labelled by the profile at the turn's end, as since CFD-1: only the transcript is checked here.)
+  await $.turn.start({ text: 'client prompt', turnId: 'c-t1' })
+  text += syntheticTurn(Date.now(), 'CLIENT_STEPS')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await switchProfile($, 'acme')
+  await $.turn.complete({ reason: 'answer', answer: 'a1', turnId: 'c-t1', usage: { model: 'claude-opus-5-5', input_tokens: 300, output_tokens: 80 } } as never)
+  await clock.settle()
+  // Turn 2 runs on the sandbox profile throughout.
+  await $.turn.start({ text: 'inspect two', turnId: 's-t2' })
+  text += syntheticTurn(Date.now(), 'two')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a2', turnId: 's-t2', usage: { model: 'claude-opus-5-5', input_tokens: 300, output_tokens: 80 } } as never)
+  await clock.settle()
+  const bodies = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces').map(f => f.body!)
+  expect(bodies).toHaveLength(2)
+  for (const body of bodies) expect(body).not.toContain('CLIENT_STEPS')
+  // The client turn's export read nothing; the sandbox turn read from its own start on.
+  expect(transcriptReads).toHaveLength(1)
+  expect(transcriptReads[0]!.offset).toBe(new TextEncoder().encode(syntheticTurn(0, 'CLIENT_STEPS')).length)
+  expect(bodies[0]).toContain('"name":"model"')
+  expect(bodies[0]).not.toContain('model step')
+  expect(bodies[1]).toContain('model step 2')
+  expect(bodies[1]).toContain('done two: all clear')
+})
+
+test('E2E step generations: an answer whose last line lands just after the turn ends is read once more', async ($, on) => {
+  let text = ''
+  const transcriptReads: Array<{ offset?: number; length?: number }> = []
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_TRACE_STEP_GENERATIONS: '1' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, transcript: () => text, transcriptReads })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'inspect late', turnId: 'late-t1' })
+  const full = syntheticTurn(Date.now(), 'late')
+  // All but the answering step's line is written when the turn completes.
+  const cut = full.lastIndexOf('{"type":"assistant"')
+  text = full.slice(0, cut)
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'done', turnId: 'late-t1', usage: { model: 'claude-opus-5-5', input_tokens: 1, output_tokens: 1 } } as never)
+  await clock.settle()
+  expect(transcriptReads).toHaveLength(1)
+  text = full
+  await clock.advance(1000)
+  expect(transcriptReads).toHaveLength(2)
+  expect(transcriptReads[1]!.offset).toBe(transcriptReads[0]!.offset)
+  const bodies = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces').map(f => f.body!)
+  expect(bodies).toHaveLength(1)
+  expect(bodies[0]).toContain('model step 2')
+  expect(bodies[0]).toContain('done late: all clear')
+})
+
+// Review round 1: offsets per turn, fail-closed stat, the settle read, structural fields.
+function stepPosts(fetches: Array<{ url: string; body?: string }>) {
+  return fetches
+    .filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+    .map(f => {
+      const spans = JSON.parse(f.body!).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+      const root = spans.find(span => span.name === 'claude-foundry turn')!
+      const turnId = root.attributes.find(a => a.key === 'foundry.turn.id')?.value.stringValue
+      const environment = root.attributes.find(a => a.key === 'langfuse.environment')?.value.stringValue
+      const steps = spans.filter(span => span.name.startsWith('model step')).length
+      const model = spans.filter(span => span.name === 'model').length
+      return { turnId, environment, steps, model, body: f.body! }
+    })
+}
+
+const USAGE = { model: 'claude-opus-5-5', input_tokens: 300, output_tokens: 80 }
+
+test('E2E step generations: back-to-back turns each read their own lines, however late the first export runs', async ($, on) => {
+  let text = ''
+  const env = { ...SANDBOX_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, transcript: () => text })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'one', turnId: 't1' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  // Turn 1's answering step is not written yet when it completes: its export waits to read again.
+  const one = syntheticTurn(Date.now(), 'TURN_ONE')
+  text += one.slice(0, one.lastIndexOf('{"type":"assistant"'))
+  await $.turn.complete({ reason: 'answer', answer: 'a1', turnId: 't1', usage: USAGE } as never)
+  text += one.slice(one.lastIndexOf('{"type":"assistant"'))
+  // Turn 2 starts at once, before turn 1's export has read, and writes its own lines.
+  await $.turn.start({ text: 'two', turnId: 't2' })
+  text += syntheticTurn(Date.now(), 'TURN_TWO')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a2', turnId: 't2', usage: USAGE } as never)
+  await clock.advance(1000)
+  const posts = stepPosts(fetches)
+  const t1 = posts.find(p => p.turnId === 't1')!
+  const t2 = posts.find(p => p.turnId === 't2')!
+  expect(t1.steps).toBe(2)
+  expect(t1.body).toContain('done TURN_ONE: all clear')
+  expect(t1.body).not.toContain('TURN_TWO')
+  expect(t2.steps).toBe(2)
+  expect(t2.body).toContain('done TURN_TWO: all clear')
+  expect(t2.body).not.toContain('TURN_ONE')
+})
+
+test('E2E step generations: a client turn right after a sandbox turn never reaches the sandbox trace', async ($, on) => {
+  let text = ''
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, profile: 'acme', otherProfiles: ['client-one'], transcript: () => text })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'sandbox', turnId: 's1' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  text += syntheticTurn(Date.now(), 'SANDBOX_ONE')
+  // No settle: turn 1's export is still under way when the switch and turn 2 come.
+  await $.turn.complete({ reason: 'answer', answer: 'a1', turnId: 's1', usage: USAGE } as never)
+  await switchProfile($, 'client-one')
+  await $.turn.start({ text: 'client', turnId: 'c2' })
+  text += syntheticTurn(Date.now(), 'CLIENT_SECRET_TWO')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a2', turnId: 'c2', usage: USAGE } as never)
+  await clock.advance(1000)
+  const posts = stepPosts(fetches)
+  for (const post of posts) expect(post.body).not.toContain('CLIENT_SECRET_TWO')
+  const s1 = posts.find(p => p.turnId === 's1')!
+  expect(s1.environment).toBe('zap-sandbox')
+  expect(s1.body).toContain('done SANDBOX_ONE: all clear')
+  const c2 = posts.find(p => p.turnId === 'c2')
+  if (c2) expect(c2.steps).toBe(0)
+})
+
+test('E2E step generations: a transcript that cannot be measured at the turn start gets no steps, and nothing earlier is read', async ($, on) => {
+  let text = ''
+  let failStat = false
+  const transcriptReads: Array<{ offset?: number; length?: number }> = []
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_STEP_GENERATIONS: '1', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, profile: 'client-one', otherProfiles: ['acme'], transcript: () => text, transcriptReads, statFails: () => failStat })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'client', turnId: 'c1' })
+  text += syntheticTurn(Date.now(), 'CLIENT_TURN_1_SECRET')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a1', turnId: 'c1', usage: USAGE } as never)
+  await clock.settle()
+  await switchProfile($, 'acme')
+  // One transient stat failure at turn 2's start.
+  failStat = true
+  await $.turn.start({ text: 'sandbox', turnId: 's2' })
+  failStat = false
+  text += syntheticTurn(Date.now(), 'two')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a2', turnId: 's2', usage: USAGE } as never)
+  await clock.advance(1000)
+  const posts = stepPosts(fetches)
+  for (const post of posts) expect(post.body).not.toContain('CLIENT_TURN_1_SECRET')
+  const s2 = posts.find(p => p.turnId === 's2')!
+  expect(s2.environment).toBe('zap-sandbox')
+  expect(s2.steps).toBe(0)
+  expect(s2.model).toBe(1)
+  expect(transcriptReads).toHaveLength(0)
+})
+
+test('E2E step generations: a session whose transcript does not exist yet starts at 0', async ($, on) => {
+  let text: string | undefined
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_TRACE_STEP_GENERATIONS: '1' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, transcript: () => text })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'first', turnId: 'f1' })
+  text = syntheticTurn(Date.now(), 'first')
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a', turnId: 'f1', usage: USAGE } as never)
+  await clock.advance(1000)
+  expect(stepPosts(fetches)[0]!.steps).toBe(2)
+})
+
+test('E2E step generations: a settle read that finds a malformed line falls back to the usage-only span', async ($, on) => {
+  let text = ''
+  const env = { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_TRACE_STEP_GENERATIONS: '1' }
+  const { fetches, clock } = setupTelemetryHarness(on, { env, transcript: () => text })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'x', turnId: 'm1' })
+  const full = syntheticTurn(Date.now(), 'mal')
+  text = full.slice(0, full.lastIndexOf('{"type":"assistant"'))
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'a', turnId: 'm1', usage: USAGE } as never)
+  await clock.settle()
+  text += '{corrupt json line\n'
+  await clock.advance(1000)
+  const post = stepPosts(fetches)[0]!
+  expect(post.steps).toBe(0)
+  expect(post.model).toBe(1)
+})
+
+test('generation spans: ids, block types, stop reasons and model names that carry a secret are never sent whole', async () => {
+  const t0 = Date.parse('2026-12-01T00:00:00Z')
+  const { steps } = parseTranscriptSteps(
+    jsonl(
+      userLine([{ type: 'tool_result', tool_use_id: FAKE_GH, content: [{ type: FAKE_AWS }] }, { type: FAKE_RID }], t0),
+      assistantLine('m1', { type: 'tool_use', id: '10.0.0.5', name: 'Bash', input: {} }, t0, STEP_USAGE(1, 1), FAKE_AWS),
+      assistantLine('m2', { type: 'tool_use', id: 'toolu_on.acme.custom-stack.example.net', name: 'Bash', input: {} }, t0, STEP_USAGE(1, 1), 'end_turn', 'claude-acme.custom-stack.example.net'),
+    ),
+  )
+  const { spans } = buildGenerationSpans({ steps, parentSpanId: 'd'.repeat(16), environment: 'eval', turnStartMs: t0, turnEndMs: t0 + 1, redact: domainPatterns('custom-stack.example.net') })
+  const all = JSON.stringify(spans)
+  for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, '10.0.0.5', 'custom-stack.example.net']) expect(all).not.toContain(leak)
+  expect(spans[1]!.attributes['gen_ai.request.model']).toBe('unnamed-model')
 })

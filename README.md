@@ -468,6 +468,22 @@ redacted first, as every exported value is, then cut to 32 KiB. The root
 carries `foundry.full_io` to say whether the turn got it. It can go in
 `otel.env`; an environment value wins over the file's.
 
+`FOUNDRY_TRACE_STEP_GENERATIONS=1` (or `true`, `on`; `FOUNDRY_TRACE_FULL_IO=1`
+turns it on too) replaces a main turn's usage-only `model` span with one
+Langfuse generation per model call (`model step N`), read from the lines
+the turn added to Claude Code's session transcript
+(`~/.claude/projects/<cwd>/<session id>.jsonl`). Each carries the model, its
+token usage, `gen_ai.input.messages` (what reached the model since the step
+before: the prompt or tool results), `gen_ai.output.messages` (text, tool
+calls, thinking) and `foundry.generation.thinking`; never a thinking
+signature or an image's bytes. Every message and thinking block is redacted
+in full first, then cut to 32 KiB. It is gated as full I/O is: only on turns
+training-eligible when they start and when they are exported, never on
+`client-prod`, and `FOUNDRY_OTEL_TOOL_IO=off` wins over it. The transcript is
+read from where the turn started, never before, so no earlier turn's lines
+reach it. A missing, unreadable or malformed transcript, or a subagent turn,
+keeps the usage-only `model` span.
+
 ## Develop
 
 ```

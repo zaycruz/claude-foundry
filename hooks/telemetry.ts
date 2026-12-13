@@ -24,6 +24,7 @@ export const TRACE_ENV_KEYS: readonly string[] = [
   'FOUNDRY_TRACE_ENV',
   'FOUNDRY_TRACE_SANDBOX_PROFILES',
   'FOUNDRY_TRACE_FULL_IO',
+  'FOUNDRY_TRACE_STEP_GENERATIONS',
 ]
 
 /**
@@ -176,6 +177,15 @@ export function classifyTrace(env: TraceEnv, profile: string | null | undefined)
 /** FOUNDRY_TRACE_FULL_IO: on for 1, true or on (any case); anything else, unset included, is off. */
 export function fullIoRequested(env: TraceEnv): boolean {
   return ['1', 'true', 'on'].includes(env.FOUNDRY_TRACE_FULL_IO?.trim().toLowerCase() ?? '')
+}
+
+/**
+ * Per-step generations from the session transcript: asked for by
+ * FOUNDRY_TRACE_STEP_GENERATIONS, or by FOUNDRY_TRACE_FULL_IO, with the same
+ * spelling (1, true, on). Asking is not enough: fullIoAllowed gates each turn.
+ */
+export function stepGenerationsRequested(env: TraceEnv): boolean {
+  return fullIoRequested(env) || ['1', 'true', 'on'].includes(env.FOUNDRY_TRACE_STEP_GENERATIONS?.trim().toLowerCase() ?? '')
 }
 
 /**
@@ -400,6 +410,12 @@ export function fullToolIo(params: { foundry: boolean; input: unknown; ran: unkn
 
 /** Redacted, capped JSON for one attribute; undefined when the value cannot be serialized. */
 export function serializePayload(value: unknown, extra: readonly RegExp[] = []): string | undefined {
+  const json = redactedJson(value, extra)
+  return json === undefined ? undefined : cap(json)
+}
+
+/** serializePayload's redaction (keys, nested JSON, flag values, patterns, URLs) with no cap: for a caller that bounds the whole after. */
+function redactedJson(value: unknown, extra: readonly RegExp[]): string | undefined {
   if (value === undefined || value === null) return undefined
   try {
     const json = JSON.stringify(value, (key, item: unknown) => {
@@ -413,7 +429,7 @@ export function serializePayload(value: unknown, extra: readonly RegExp[] = []):
           parsed = JSON.parse(item)
         } catch {}
         if (typeof parsed === 'object' && parsed !== null) {
-          const nested = serializePayload(parsed, extra)
+          const nested = redactedJson(parsed, extra)
           try {
             return JSON.parse(nested ?? 'null')
           } catch {
@@ -423,7 +439,7 @@ export function serializePayload(value: unknown, extra: readonly RegExp[] = []):
       }
       return redactString(item, extra)
     })
-    return json === undefined ? undefined : cap(json)
+    return json
   } catch {
     return undefined
   }
@@ -1266,4 +1282,288 @@ export function summarizeLangfuseTraces(
   } catch {
     return null
   }
+}
+
+// ---------- Per-step generations from the session transcript ----------
+//
+// Claude Code writes each session to ~/.claude/projects/<cwd as a name>/<session id>.jsonl,
+// one JSON object a line: a user line per prompt or tool result, an assistant
+// line per content block, the blocks of one model call sharing `message.id`.
+// Under FOUNDRY_TRACE_FULL_IO or FOUNDRY_TRACE_STEP_GENERATIONS, on a turn
+// fullIoAllowed lets through, the lines the turn added become one generation
+// per model call. The transcript is read as data and never trusted: a line that
+// does not parse fails the whole turn back to the usage-only `model` span.
+
+/** The most generation spans one turn carries; the rest are counted on the root. */
+export const MAX_GENERATIONS = 100
+/** The most transcript bytes one turn reads: one `$.fs.read` range at most. */
+export const TRANSCRIPT_MAX_READ_BYTES = 4 * 1024 * 1024
+
+/**
+ * The session transcript's path, or null where it cannot be named safely: HOME
+ * and the directory absolute, the session id a plain name (no `/` or `..`), the
+ * project's name as Claude Code writes it (every character but A-Z a-z 0-9 as
+ * `-`; a name over 200 characters, which Claude Code shortens with a hash, is
+ * not guessed).
+ */
+export function transcriptPath(home: string, cwd: string, sessionId: string): string | null {
+  const root = home.trim().replace(/\/+$/, '')
+  if (!root.startsWith('/') || !cwd.startsWith('/')) return null
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return null
+  const project = cwd.replace(/[^A-Za-z0-9]/g, '-')
+  if (project.length > 200) return null
+  return `${root}/.claude/projects/${project}/${sessionId}.jsonl`
+}
+
+/** The complete lines of a transcript range (up to its last newline) and their length in UTF-8 bytes. */
+export function completeLines(text: string): { text: string; bytes: number } {
+  const end = text.lastIndexOf('\n')
+  if (end < 0) return { text: '', bytes: 0 }
+  const whole = text.slice(0, end + 1)
+  let bytes = 0
+  for (const char of whole) bytes += utf8Length(char.codePointAt(0)!)
+  return { text: whole, bytes }
+}
+
+/** One part of a message, in the OpenTelemetry GenAI shape (gen_ai.input.messages / gen_ai.output.messages). */
+export type GenAiPart =
+  | { type: 'text'; content: unknown }
+  | { type: 'reasoning'; content: unknown }
+  | { type: 'tool_call'; id?: string; name: string; arguments: unknown }
+  | { type: 'tool_call_response'; id?: string; response: unknown }
+  | { type: 'blob'; modality: string }
+export type GenAiMessage = { role: string; parts: GenAiPart[]; finish_reason?: string }
+
+export type TranscriptStep = {
+  messageId: string
+  model: string
+  /** What the model was given since the step before it: the prompt, or tool results. */
+  input: GenAiMessage[]
+  /** The step's answer: text, tool calls and reasoning, in order. */
+  output: GenAiPart[]
+  thinking: string[]
+  stopReason?: string
+  usage: { input: number; output: number; cacheRead: number; cacheCreation: number }
+  /** Wall-clock milliseconds from the line timestamps; undefined where none parses. */
+  startMs?: number
+  endMs?: number
+}
+
+// Fields copied whole (ids, block types, stop reasons) only when they have the
+// shape the API gives them and the redactor would leave them as they are; at
+// export they pass the redactor again with the operator's own patterns.
+const STRUCTURAL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/
+const structural = (value: unknown): string | undefined => (typeof value === 'string' && STRUCTURAL.test(value) && redactString(value) === value ? value : undefined)
+// A model name may carry a version after `@`; one the redactor would change is not sent.
+function modelName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$/.test(value)) return undefined
+  return redactString(value) === value ? value : 'unnamed-model'
+}
+
+const tokenCount = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : 0)
+
+function lineTime(entry: Record<string, unknown>): number | undefined {
+  if (typeof entry.timestamp !== 'string') return undefined
+  const ms = Date.parse(entry.timestamp)
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+// Tool results carry text, or blocks of text and images: images are named, never copied.
+function resultContent(content: unknown): unknown {
+  if (!Array.isArray(content)) return content
+  return content.map(block => (isRecord(block) && block.type === 'text' ? block.text : isRecord(block) ? `[${structural(block.type) ?? 'block'}]` : block))
+}
+
+function userParts(content: unknown): GenAiPart[] {
+  if (typeof content === 'string') return content === '' ? [] : [{ type: 'text', content }]
+  if (!Array.isArray(content)) return []
+  const parts: GenAiPart[] = []
+  for (const block of content) {
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string') parts.push({ type: 'text', content: block.text })
+    else if (block.type === 'tool_result') {
+      parts.push({ type: 'tool_call_response', ...(structural(block.tool_use_id) ? { id: structural(block.tool_use_id) } : {}), response: resultContent(block.content) })
+    } else if (typeof block.type === 'string') parts.push({ type: 'blob', modality: structural(block.type) ?? 'other' })
+  }
+  return parts
+}
+
+// An assistant block: thinking text only (its signature never), tool calls with their input.
+function assistantParts(content: unknown, thinking: string[]): GenAiPart[] {
+  const parts: GenAiPart[] = []
+  for (const block of Array.isArray(content) ? content : []) {
+    if (!isRecord(block)) continue
+    if (block.type === 'text' && typeof block.text === 'string' && block.text !== '') parts.push({ type: 'text', content: block.text })
+    else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim() !== '') {
+      thinking.push(block.thinking)
+      parts.push({ type: 'reasoning', content: block.thinking })
+    } else if (block.type === 'tool_use' || block.type === 'server_tool_use') {
+      parts.push({ type: 'tool_call', ...(structural(block.id) ? { id: structural(block.id) } : {}), name: typeof block.name === 'string' ? block.name : 'unknown', arguments: block.input ?? {} })
+    }
+  }
+  return parts
+}
+
+/**
+ * The model calls in a run of complete transcript lines, in order. `malformed`
+ * when a non-blank line is not a JSON object: the caller then sends none.
+ * Lines of a subagent (isSidechain), meta lines and the engine's own synthetic
+ * answers are skipped; a step's input is what reached the model since the step
+ * before it (the turn's prompt, tool results), not the whole context.
+ */
+export function parseTranscriptSteps(text: string): { steps: TranscriptStep[]; malformed: boolean } {
+  const steps: TranscriptStep[] = []
+  let pending: GenAiMessage[] = []
+  let pendingMs: number | undefined
+  let current: TranscriptStep | undefined
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    let entry: unknown
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      return { steps: [], malformed: true }
+    }
+    if (!isRecord(entry)) return { steps: [], malformed: true }
+    if (entry.isSidechain === true || entry.isMeta === true) continue
+    const message = isRecord(entry.message) ? entry.message : undefined
+    if (message === undefined) continue
+    const at = lineTime(entry)
+    if (entry.type === 'user' && message.role === 'user') {
+      const parts = userParts(message.content)
+      if (parts.length > 0) pending.push({ role: 'user', parts })
+      pendingMs ??= at
+      current = undefined
+      continue
+    }
+    if (entry.type !== 'assistant' || message.role !== 'assistant') continue
+    // The engine's own answers (`<synthetic>`, an error) are no model call; neither is a model it cannot name.
+    const model = modelName(message.model)
+    if (model === undefined) continue
+    const messageId = structural(message.id) ?? `line-${steps.length}`
+    if (current === undefined || current.messageId !== messageId) {
+      current = { messageId, model, input: pending, output: [], thinking: [], usage: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, startMs: pendingMs ?? at, endMs: at }
+      steps.push(current)
+      pending = []
+      pendingMs = undefined
+    }
+    current.output.push(...assistantParts(message.content, current.thinking))
+    if (at !== undefined) current.endMs = at
+    const stopReason = structural(message.stop_reason)
+    if (stopReason !== undefined) current.stopReason = stopReason
+    // Every line of a call repeats its usage, the last the most complete.
+    if (isRecord(message.usage)) {
+      current.usage = {
+        input: tokenCount(message.usage.input_tokens),
+        output: tokenCount(message.usage.output_tokens),
+        cacheRead: tokenCount(message.usage.cache_read_input_tokens),
+        cacheCreation: tokenCount(message.usage.cache_creation_input_tokens),
+      }
+    }
+  }
+  return { steps, malformed: false }
+}
+
+// The full redactor on one value, before any bound: the value redacted, as data again.
+function redactValue(value: unknown, extra: readonly RegExp[]): unknown {
+  if (value === undefined || value === null) return value
+  const json = redactedJson(value, extra)
+  if (json === undefined) return REDACTED
+  try {
+    return JSON.parse(json)
+  } catch {
+    return REDACTED
+  }
+}
+
+// A field sent whole or not at all: any match of the patterns (the operator's included) replaces all of it.
+const wholeOrRedacted = (value: string, extra: readonly RegExp[]) => (redactString(value, extra) === value ? value : REDACTED)
+
+/** Every part's content, arguments and response through the full redactor; a tool's name and ids through the patterns. */
+export function redactParts(parts: readonly GenAiPart[], extra: readonly RegExp[] = []): GenAiPart[] {
+  return parts.map(part => {
+    switch (part.type) {
+      case 'text':
+      case 'reasoning':
+        return { ...part, content: redactValue(part.content, extra) }
+      case 'tool_call':
+        return { ...part, ...(part.id !== undefined ? { id: wholeOrRedacted(part.id, extra) } : {}), name: redactString(part.name, extra), arguments: redactValue(part.arguments, extra) }
+      case 'tool_call_response':
+        return { ...part, ...(part.id !== undefined ? { id: wholeOrRedacted(part.id, extra) } : {}), response: redactValue(part.response, extra) }
+      default:
+        return { ...part, modality: wholeOrRedacted(part.modality, extra) }
+    }
+  })
+}
+
+export type GenerationSpansParams = {
+  steps: readonly TranscriptStep[]
+  parentSpanId: string
+  environment: TraceEnvironment
+  turnStartMs: number
+  turnEndMs: number
+  redact?: readonly RegExp[]
+  /** The turn's own prompt, for a first step whose prompt line came before the turn's offset. */
+  prompt?: string
+}
+
+/**
+ * One Langfuse generation per model call, under the turn's root: model, usage,
+ * and its input and output messages and thinking, each message and thinking
+ * block redacted in full first and only then bounded to FULL_IO_MAX_BYTES.
+ * Only for a turn the full-I/O gate let through: the caller checks it.
+ */
+export function buildGenerationSpans(params: GenerationSpansParams): { spans: SpanRecord[]; dropped: number } {
+  const extra = params.redact ?? []
+  const kept = params.steps.slice(0, MAX_GENERATIONS)
+  const clamp = (ms: number | undefined, fallback: number) => Math.min(params.turnEndMs, Math.max(params.turnStartMs, ms ?? fallback))
+  const spans = kept.map((step, index) => {
+    let input = step.input
+    if (index === 0 && params.prompt && !input.some(message => message.parts.some(part => part.type === 'text'))) {
+      input = [{ role: 'user', parts: [{ type: 'text', content: params.prompt }] }, ...input]
+    }
+    const inputMessages = input.map(message => ({ role: message.role, parts: redactParts(message.parts, extra) }))
+    const stopReason = step.stopReason === undefined ? undefined : wholeOrRedacted(step.stopReason, extra)
+    const model = redactString(step.model, extra) === step.model ? step.model : 'unnamed-model'
+    const outputMessages: GenAiMessage[] = [{ role: 'assistant', parts: redactParts(step.output, extra), ...(stopReason ? { finish_reason: stopReason } : {}) }]
+    const thinking = step.thinking.map(block => {
+      const redacted = redactValue(block, extra)
+      return typeof redacted === 'string' ? redacted : JSON.stringify(redacted)
+    })
+    const inputJson = capBytes(JSON.stringify(inputMessages), FULL_IO_MAX_BYTES)
+    const outputJson = capBytes(JSON.stringify(outputMessages), FULL_IO_MAX_BYTES)
+    const startMs = clamp(step.startMs, params.turnStartMs)
+    const attributes: SpanRecord['attributes'] = {
+      'langfuse.observation.type': 'generation',
+      'langfuse.environment': params.environment,
+      'gen_ai.operation.name': 'chat',
+      'gen_ai.request.model': model,
+      'gen_ai.response.model': model,
+      'langfuse.observation.model.name': model,
+      'gen_ai.input.messages': inputJson,
+      'gen_ai.output.messages': outputJson,
+      'langfuse.observation.input': inputJson,
+      'langfuse.observation.output': outputJson,
+      'gen_ai.usage.input_tokens': step.usage.input,
+      'gen_ai.usage.output_tokens': step.usage.output,
+      'langfuse.observation.usage_details': JSON.stringify({
+        input: step.usage.input,
+        output: step.usage.output,
+        cache_read_input_tokens: step.usage.cacheRead,
+        cache_creation_input_tokens: step.usage.cacheCreation,
+      }),
+      'foundry.generation.step': index + 1,
+    }
+    if (stopReason) attributes['gen_ai.response.finish_reasons'] = [stopReason]
+    if (thinking.length > 0) attributes['foundry.generation.thinking'] = capBytes(thinking.join('\n\n'), FULL_IO_MAX_BYTES)
+    return {
+      spanId: randomHex(16),
+      parentSpanId: params.parentSpanId,
+      name: `model step ${index + 1}`,
+      startMs,
+      endMs: Math.max(startMs, clamp(step.endMs, params.turnEndMs)),
+      attributes,
+    }
+  })
+  return { spans, dropped: params.steps.length - kept.length }
 }

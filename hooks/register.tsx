@@ -131,9 +131,11 @@ import {
   wouldWriteOnStack,
 } from './policy'
 import {
+  buildGenerationSpans,
   buildToolSpan,
   buildTurnAttributes,
   classifyTrace,
+  completeLines,
   domainPatterns,
   fullIoAllowed,
   fullIoRequested,
@@ -142,16 +144,20 @@ import {
   langfuseApiBase,
   otlpBody,
   parseEnvFile,
+  parseTranscriptSteps,
   randomHex,
   redactString,
   resourceAttributes,
   serializeFullIo,
   serializePayload,
   type SpanRecord,
+  stepGenerationsRequested,
   summarizeLangfuseTraces,
   type TraceConfig,
   type TraceEnv,
   traceConfig,
+  TRANSCRIPT_MAX_READ_BYTES,
+  transcriptPath,
 } from './telemetry'
 
 const SCOPE = { plugin: 'foundry', key: 'scope' } as const
@@ -626,7 +632,8 @@ async function xdgConfigHome($: EngineInterface): Promise<string> {
 // subprocess; keys and headers stay in the mod's memory and are never shown.
 // Tracing never changes a gate outcome and never blocks a turn.
 // fullIo is FOUNDRY_TRACE_FULL_IO as asked; each turn's export checks it again against that turn's tenancy (fullIoAllowed).
-type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv; fullIo: boolean }
+// stepGenerations is FOUNDRY_TRACE_FULL_IO or FOUNDRY_TRACE_STEP_GENERATIONS as asked, gated the same way per turn.
+type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv; fullIo: boolean; stepGenerations: boolean }
 type TurnTrace = {
   traceId: string
   rootSpanId: string
@@ -641,7 +648,12 @@ type TurnTrace = {
   fullIo: Map<string, { input?: string; output?: string }>
   // Whether the gate held when the turn started; a turn begun on a client profile gets no full I/O.
   fullIoAtStart?: boolean
+  // The main turn's own range of the session transcript, when the step-generation
+  // gate held at its start: from its size then, to the size when the next main
+  // turn started (open while none has). Its export reads that range and no other.
+  transcript?: TranscriptRange
 }
+type TranscriptRange = { path: string; from: number; to?: number }
 type GateNote = {
   outcome?: string
   reason?: string
@@ -669,6 +681,9 @@ const turnTraces = new Map<string, TurnTrace>()
 // kept only when the gate held then; and which subagents are the mod's own.
 const subagentPrompts = new Map<string, { text: string; profile: string }>()
 const foundryAgents = new Set<string>()
+// The session's transcript offset tracking: the range of the latest main turn,
+// still open, closed by the next main turn's start before that turn writes a line.
+let openTranscript: TranscriptRange | null = null
 const MAX_REMEMBERED_AGENTS = 200
 const ENV_FILE_TIMEOUT_MS = 10_000
 const MAX_SPANS = 200
@@ -722,6 +737,7 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     FOUNDRY_TRACE_ENV: read(await $.env.get('FOUNDRY_TRACE_ENV')),
     FOUNDRY_TRACE_SANDBOX_PROFILES: read(await $.env.get('FOUNDRY_TRACE_SANDBOX_PROFILES')),
     FOUNDRY_TRACE_FULL_IO: read(await $.env.get('FOUNDRY_TRACE_FULL_IO')),
+    FOUNDRY_TRACE_STEP_GENERATIONS: read(await $.env.get('FOUNDRY_TRACE_STEP_GENERATIONS')),
   }
   for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
   let source = 'environment'
@@ -737,7 +753,12 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     const fromFile = await traceEnvFromFile($, path).catch(() => null)
     if (fromFile === null) return
     // The tenancy and full-I/O keys keep the environment's value over the file's: the file must not relabel a client run, nor turn on full I/O the environment turned off.
-    const declared = { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES, FOUNDRY_TRACE_FULL_IO: env.FOUNDRY_TRACE_FULL_IO }
+    const declared = {
+      FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV,
+      FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES,
+      FOUNDRY_TRACE_FULL_IO: env.FOUNDRY_TRACE_FULL_IO,
+      FOUNDRY_TRACE_STEP_GENERATIONS: env.FOUNDRY_TRACE_STEP_GENERATIONS,
+    }
     // An operator's tool I/O opt-out in the environment holds too: the file cannot turn tool I/O back on.
     const toolIoOff = { FOUNDRY_OTEL_TOOL_IO: env.FOUNDRY_OTEL_TOOL_IO, PALANTIR_AGENT_OTEL_TOOL_IO: env.PALANTIR_AGENT_OTEL_TOOL_IO }
     Object.assign(env, fromFile)
@@ -759,9 +780,11 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     tenancyEnv: { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES },
     // FOUNDRY_OTEL_TOOL_IO=off is the operator's opt-out of tool I/O: it wins over full I/O.
     fullIo: config.toolIo && fullIoRequested(env),
+    // Generations carry the model's whole I/O: the tool I/O opt-out wins over them too.
+    stepGenerations: config.toolIo && stepGenerationsRequested(env),
   }
   $.ui.log(`foundry: tracing to ${config.host}`, { to: 'debug' })
-  const fullIoNote = tracing.fullIo ? ', full I/O on sandbox and eval turns' : ''
+  const fullIoNote = tracing.fullIo ? ', full I/O and model steps on sandbox and eval turns' : tracing.stepGenerations ? ', model steps on sandbox and eval turns' : ''
   tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${fullIoNote}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
 }
 
@@ -884,10 +907,82 @@ function rememberPrompt(key: string, text: string, gate: { allowed: boolean; pro
 
 async function noteTurnStart($: EngineInterface, key: string, text: string, nowMs: number, turnId?: string): Promise<void> {
   const turn = startTurn(key, text, nowMs, turnId)
-  if (tracing === null || !tracing.fullIo) return
+  if (tracing === null) return
+  if (key === 'main' && tracing.stepGenerations) await noteTranscriptStart($, turn).catch(() => undefined)
+  if (!tracing.fullIo) return
   const gate = await fullIoGate($)
   turn.fullIoAtStart = gate.allowed
   rememberPrompt(key, text, gate)
+}
+
+// The session transcript, as Claude Code names it, from HOME, the session's directory and id; null where it cannot be named.
+async function sessionTranscript($: EngineInterface): Promise<string | null> {
+  const [home, cwd, sessionId] = await Promise.all([homeDir($), $.session.cwd().catch(() => ''), $.session.id().catch(() => '')])
+  return transcriptPath(home, cwd, sessionId)
+}
+
+// Each main turn's generations are the transcript's lines from where it started
+// to where the next main turn started: both offsets are taken at the turn starts
+// and kept on the turns, so an export that runs late reads its own turn's lines,
+// never a later turn's (a client one above all), and never an earlier one's.
+// A transcript that cannot be measured gets no steps: only one known not to
+// exist yet starts at 0. The turn's prompt line may land before its start: the
+// turn's own prompt stands in for it.
+async function noteTranscriptStart($: EngineInterface, turn: TurnTrace): Promise<void> {
+  if (tracing === null || !tracing.stepGenerations) return
+  // The previous main turn ends here, whatever this one's fate.
+  const previous = openTranscript
+  openTranscript = null
+  const path = await sessionTranscript($)
+  const size = path === null ? null : await transcriptSize($, path)
+  if (previous !== null) previous.to = path === previous.path && size !== null ? size : previous.from
+  if (path === null || size === null) return
+  const range: TranscriptRange = { path, from: size }
+  openTranscript = range
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  if (fullIoAllowed(true, classifyTrace(tracing.tenancyEnv, profile))) turn.transcript = range
+}
+
+// The transcript's size now: 0 while it does not exist, null where that cannot be told.
+async function transcriptSize($: EngineInterface, path: string): Promise<number | null> {
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat !== null) return stat.kind === 'file' ? stat.size : null
+  const exists = await $.fs.exists(path).catch(() => null)
+  return exists === false ? 0 : null
+}
+
+// The model calls in the turn's range (to its end, or the file's end while it is
+// open), up to the last complete line; null where there are none to send: no
+// transcript, unreadable, shrunk, too large, or a line that is not JSON.
+type TranscriptSteps = ReturnType<typeof parseTranscriptSteps>['steps']
+async function readTranscript($: EngineInterface, range: TranscriptRange): Promise<TranscriptSteps | null> {
+  const stat = await $.fs.stat(range.path).catch(() => null)
+  if (stat === null || stat.kind !== 'file') return null
+  // Read the bound once: a next turn's start may close the range meanwhile.
+  const to = range.to ?? stat.size
+  if (stat.size < to || to < range.from || to - range.from > TRANSCRIPT_MAX_READ_BYTES) return null
+  if (to === range.from) return []
+  const text = await $.fs.read(range.path, { offset: range.from, length: to - range.from }).catch(() => null)
+  if (typeof text !== 'string') return null
+  const parsed = parseTranscriptSteps(completeLines(text).text)
+  return parsed.malformed ? null : parsed.steps
+}
+
+// A turn that answered ends on a step the model ended: if the transcript reads
+// but that line is not in it yet, read once more after a moment (within the
+// turn's range still); if that read fails, the turn falls back.
+const TRANSCRIPT_SETTLE_MS = 300
+const unsettled = (steps: TranscriptSteps | null) => steps !== null && steps.at(-1)?.stopReason !== 'end_turn'
+
+async function transcriptSteps($: EngineInterface, range: TranscriptRange, answered: boolean): Promise<TranscriptSteps | null> {
+  let steps = await readTranscript($, range)
+  if (answered && unsettled(steps)) {
+    await $.clock.sleep(TRANSCRIPT_SETTLE_MS).catch(() => undefined)
+    steps = await readTranscript($, range)
+  }
+  return steps === null || steps.length === 0 ? null : steps
 }
 
 type TurnEnd = { answer: string; usage: unknown; reason: string; endMs: number; turnId?: string; durationMs?: number }
@@ -968,8 +1063,19 @@ async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promis
   const spans = [root, ...turn.spans]
   // Langfuse reads the environment per observation; children carry the root's so none lands in 'default'.
   for (const span of turn.spans) span.attributes['langfuse.environment'] = tenancy.environment
+  // Per-step generations, under the same gate as full I/O and only for a main
+  // turn that began past it; any trouble with the transcript falls back to the
+  // usage-only span below.
+  const stepsAllowed = tracing.stepGenerations && key === 'main' && turn.transcript !== undefined && fullIoAllowed(true, tenancy)
+  const steps = stepsAllowed ? await transcriptSteps($, turn.transcript!, reason === 'answer').catch(() => null) : null
+  const generations = steps && steps.length > 0 ? buildGenerationSpans({ steps, parentSpanId: turn.rootSpanId, environment: tenancy.environment, turnStartMs: turn.startMs, turnEndMs: endMs, redact, prompt: turn.prompt }) : null
+  if (generations !== null) {
+    spans.push(...generations.spans)
+    root.attributes['foundry.generation.count'] = generations.spans.length
+    if (generations.dropped > 0) root.attributes['foundry.generations.dropped'] = generations.dropped
+  }
   const counted = usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; model?: string } | undefined
-  if (counted?.model) {
+  if (generations === null && counted?.model) {
     spans.push({
       spanId: randomHex(16),
       parentSpanId: turn.rootSpanId,
