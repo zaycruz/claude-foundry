@@ -442,6 +442,18 @@ are redacted; add your own domains with `FOUNDRY_OTEL_REDACT_DOMAINS=...`.
 `/trace` shows the collector's host, never a header. Export is fire-and-forget
 and never changes what a tool call does.
 
+Every turn's root trace carries `langfuse.environment`, `foundry.profile`,
+`foundry.tenant_class`, `foundry.training_eligible`, `foundry.approval_mode`
+and `foundry.harness_version`. The classification fails closed: a turn is
+`client-prod` / `client` / not training-eligible unless
+`FOUNDRY_TRACE_ENV=eval` (an eval run), or the active profile is named
+exactly in `FOUNDRY_TRACE_SANDBOX_PROFILES` (comma-separated, no wildcards)
+and `FOUNDRY_TRACE_ENV` is unset or `zap-sandbox`, which makes it
+`zap-sandbox`. `FOUNDRY_TRACE_ENV=client-prod` beats the allowlist, and any
+other value counts as `client-prod`. Only `zap-sandbox` and `eval` turns are
+training-eligible. Both keys can go in `otel.env`, but an environment value
+wins over the file's.
+
 ## Develop
 
 ```

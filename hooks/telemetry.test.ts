@@ -21,6 +21,10 @@
 // 14. Subagent turns drop their prompt input because turn.start hardcodes 'main'.
 // 15. Spilled or truncated JSON envelopes bypass key-based redaction.
 // 16. /trace cannot verify Langfuse health or session traces before a turn exports.
+// 17. A root trace leaves without tenant/training metadata, or a client run is
+//     marked training-eligible: unset, unknown or misspelled FOUNDRY_TRACE_ENV,
+//     an unlisted profile, FOUNDRY_TRACE_ENV=zap-sandbox on its own, or an
+//     otel.env that tries to relabel an environment-declared client-prod run.
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
@@ -28,6 +32,8 @@ import {
   base64,
   buildToolSpan,
   buildTurnAttributes,
+  classifyTrace,
+  CLIENT_TENANCY,
   domainPatterns,
   extractJsonEnvelope,
   extractOrthancInvocation,
@@ -38,6 +44,8 @@ import {
   parseBashOrthancCommands,
   parseEnvFile,
   parseOtlpHeaders,
+  sandboxProfiles,
+  TRACE_ENV_KEYS,
   randomHex,
   redactArgs,
   redactJsonKeyValues,
@@ -384,6 +392,7 @@ test('buildToolSpan and buildTurnAttributes emit queryable Langfuse/OTLP attribu
     approvalMode: 'auto',
     fdeBranchRid: 'ri.branch..branch.00000000-0000-0000-0000-000000000000',
     fdeGoal: 'fix ontology',
+    harnessVersion: '0.0.0-test',
   })
   expect(turnAttrs['langfuse.trace.name']).toBe('claude-foundry subagent turn')
   expect(turnAttrs['langfuse.trace.tags']).toEqual(['claude-foundry', 'subagent', 'orthanc', 'plan', 'fde', 'error'])
@@ -395,6 +404,93 @@ test('buildToolSpan and buildTurnAttributes emit queryable Langfuse/OTLP attribu
   expect(turnAttrs['foundry.error_types']).toEqual(['usage-error'])
   expect(turnAttrs['foundry.has_error']).toBe(true)
   expect(turnAttrs['langfuse.observation.level']).toBe('ERROR')
+  // No tenancy given: stamped fail-closed, never left off.
+  expect(turnAttrs['langfuse.environment']).toBe('client-prod')
+  expect(turnAttrs['foundry.tenant_class']).toBe('client')
+  expect(turnAttrs['foundry.training_eligible']).toBe(false)
+  expect(turnAttrs['foundry.profile']).toBe('unset')
+  expect(turnAttrs['foundry.approval_mode']).toBe('auto')
+  expect(turnAttrs['foundry.harness_version']).toBe('0.0.0-test')
+})
+
+// ---------- Tenant & training-eligibility classification (failure 17) ----------
+
+const CLIENT = { environment: 'client-prod', tenantClass: 'client', trainingEligible: false }
+
+test('classifyTrace fails closed to client-prod when nothing vouches for the run', async () => {
+  expect(CLIENT_TENANCY).toEqual(CLIENT)
+  expect(classifyTrace({}, null)).toEqual({ ...CLIENT, profile: 'unset' })
+  expect(classifyTrace({}, '')).toEqual({ ...CLIENT, profile: 'unset' })
+  expect(classifyTrace({}, 'sandbox-a')).toEqual({ ...CLIENT, profile: 'sandbox-a' })
+  // Unknown, misspelled or empty FOUNDRY_TRACE_ENV values are client-prod.
+  for (const value of ['', '  ', 'sandbox', 'zap_sandbox', 'evaluation', 'prod', 'dev', 'true', 'internal-sandbox']) {
+    expect(classifyTrace({ FOUNDRY_TRACE_ENV: value, FOUNDRY_TRACE_SANDBOX_PROFILES: 'other' }, 'sandbox-a')).toEqual({ ...CLIENT, profile: 'sandbox-a' })
+  }
+  // A misspelled value does not fall through to the sandbox allowlist either.
+  expect(classifyTrace({ FOUNDRY_TRACE_ENV: 'sandbox', FOUNDRY_TRACE_SANDBOX_PROFILES: 'sandbox-a' }, 'sandbox-a').environment).toBe('client-prod')
+})
+
+test('classifyTrace: the sandbox profile allowlist is exact and needs an active profile', async () => {
+  const sandbox = { environment: 'zap-sandbox', tenantClass: 'internal-sandbox', trainingEligible: true }
+  const env = { FOUNDRY_TRACE_SANDBOX_PROFILES: 'sandbox-a, sandbox-b  sandbox-c' }
+  expect(classifyTrace(env, 'sandbox-a')).toEqual({ ...sandbox, profile: 'sandbox-a' })
+  expect(classifyTrace(env, 'sandbox-c')).toEqual({ ...sandbox, profile: 'sandbox-c' })
+  expect(classifyTrace({ ...env, FOUNDRY_TRACE_ENV: 'zap-sandbox' }, 'sandbox-b')).toEqual({ ...sandbox, profile: 'sandbox-b' })
+  // Not listed, a prefix, another case, or no profile at all: client.
+  for (const profile of ['client-one', 'sandbox', 'sandbox-a-prod', 'SANDBOX-A', null]) expect(classifyTrace(env, profile).environment).toBe('client-prod')
+  // FOUNDRY_TRACE_ENV=zap-sandbox alone cannot relabel an unlisted profile.
+  expect(classifyTrace({ FOUNDRY_TRACE_ENV: 'zap-sandbox' }, 'client-one')).toEqual({ ...CLIENT, profile: 'client-one' })
+  expect(classifyTrace({ FOUNDRY_TRACE_ENV: 'zap-sandbox' }, null)).toEqual({ ...CLIENT, profile: 'unset' })
+  // Wildcards are not patterns.
+  expect([...sandboxProfiles('*, sandbox-?, sandbox-a,,')]).toEqual(['sandbox-a'])
+  expect(classifyTrace({ FOUNDRY_TRACE_SANDBOX_PROFILES: '*' }, 'client-one').environment).toBe('client-prod')
+})
+
+test('classifyTrace: eval mode and client-prod precedence', async () => {
+  expect(classifyTrace({ FOUNDRY_TRACE_ENV: 'eval' }, null)).toEqual({ environment: 'eval', tenantClass: 'eval', trainingEligible: true, profile: 'unset' })
+  expect(classifyTrace({ FOUNDRY_TRACE_ENV: ' EVAL ' }, 'p').environment).toBe('eval')
+  // client-prod wins even for a listed sandbox profile.
+  const listed = { FOUNDRY_TRACE_ENV: 'client-prod', FOUNDRY_TRACE_SANDBOX_PROFILES: 'sandbox-a' }
+  expect(classifyTrace(listed, 'sandbox-a')).toEqual({ ...CLIENT, profile: 'sandbox-a' })
+  expect(classifyTrace({ ...listed, FOUNDRY_TRACE_ENV: 'Client-Prod' }, 'sandbox-a').trainingEligible).toBe(false)
+})
+
+test('buildTurnAttributes stamps tenancy last and never lets client-prod be training-eligible', async () => {
+  const base = { key: 'main', sessionId: 's', reason: 'answer', spans: [], dropped: 0, durationMs: 1, approvalMode: 'yolo', harnessVersion: '9.9.9' }
+  const eval_ = buildTurnAttributes({ ...base, tenancy: classifyTrace({ FOUNDRY_TRACE_ENV: 'eval' }, 'p1') })
+  expect(eval_).toMatchObject({
+    'langfuse.environment': 'eval',
+    'foundry.profile': 'p1',
+    'foundry.tenant_class': 'eval',
+    'foundry.training_eligible': true,
+    'foundry.approval_mode': 'yolo',
+    'foundry.harness_version': '9.9.9',
+  })
+  // A hand-built inconsistent tenancy still cannot mark client-prod as training data.
+  const forged = buildTurnAttributes({ ...base, tenancy: { environment: 'client-prod', tenantClass: 'client', trainingEligible: true, profile: '' } })
+  expect(forged['foundry.training_eligible']).toBe(false)
+  expect(forged['foundry.profile']).toBe('unset')
+})
+
+test('otel.env parsing takes the tenancy keys as plain data', async () => {
+  expect(TRACE_ENV_KEYS).toContain('FOUNDRY_TRACE_ENV')
+  expect(TRACE_ENV_KEYS).toContain('FOUNDRY_TRACE_SANDBOX_PROFILES')
+  const parsed = parseEnvFile(
+    [
+      'export FOUNDRY_TRACE_ENV="eval"',
+      "FOUNDRY_TRACE_SANDBOX_PROFILES='sandbox-a,sandbox-b'",
+      'FOUNDRY_TRACE_IGNORED=zap-sandbox',
+    ].join('\n'),
+  )
+  expect(parsed.env).toEqual({ FOUNDRY_TRACE_ENV: 'eval', FOUNDRY_TRACE_SANDBOX_PROFILES: 'sandbox-a,sandbox-b' })
+  expect(parseEnvFile('FOUNDRY_TRACE_SANDBOX_PROFILES=sandbox-a # note').env.FOUNDRY_TRACE_SANDBOX_PROFILES).toBe('sandbox-a')
+  // A quoted value followed by a comment keeps its quotes; the names then match nothing, so it stays client.
+  const quotedComment = parseEnvFile("FOUNDRY_TRACE_SANDBOX_PROFILES='sandbox-a' # note").env
+  expect(classifyTrace(quotedComment, 'sandbox-a').environment).toBe('client-prod')
+  // Shell is dropped, so the classification falls back to client-prod.
+  const shell = parseEnvFile('FOUNDRY_TRACE_ENV=$(echo eval)').env
+  expect(shell.FOUNDRY_TRACE_ENV).toBe(undefined)
+  expect(classifyTrace(shell, 'p').environment).toBe('client-prod')
 })
 
 test('summarizeLangfuseTraces extracts totals and error counts safely', async () => {
@@ -420,7 +516,16 @@ const MANIFEST = [
 const agentJson = (data: unknown, meta: Record<string, unknown> = {}, errors: unknown[] = []) =>
   JSON.stringify({ schema_version: 'foundry-agent-v1', data, meta, warnings: [], errors, artifacts: [], pagination: null })
 
-function setupTelemetryHarness(on: On, options: { langfuseStatus?: number; sessionTraces?: unknown[] } = {}) {
+type HarnessOptions = {
+  langfuseStatus?: number
+  sessionTraces?: unknown[]
+  /** Replaces the default environment (HOME and Langfuse keys) when given. */
+  env?: Record<string, string>
+  /** Contents of ~/.claude/foundry/otel.env; absent means the file does not exist. */
+  otelEnvFile?: string
+}
+
+function setupTelemetryHarness(on: On, options: HarnessOptions = {}) {
   const fetches: { url: string; method: string; headers: Record<string, string>; body?: string }[] = []
   const store = new Map<string, unknown>([['approvalMode', 'yolo']])
   const clock = mock.clock(on, { now: 1_700_000_000_000 })
@@ -454,7 +559,7 @@ function setupTelemetryHarness(on: On, options: { langfuseStatus?: number; sessi
     return { value: { exitCode: 0, stdout: agentJson({ ok: true }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('env.get', (_$, e) => {
-    const vars: Record<string, string> = {
+    const vars: Record<string, string> = options.env ?? {
       HOME: '/home/tester',
       LANGFUSE_BASE_URL: 'https://lf.example.com',
       LANGFUSE_PUBLIC_KEY: 'pk-lf-test-1234',
@@ -470,6 +575,7 @@ function setupTelemetryHarness(on: On, options: { langfuseStatus?: number; sessi
   })
   on('fs.stat', () => ({ value: { kind: 'other', size: 0, mtimeMs: 0, isLink: false } as never }))
   on('fs.read', (_$, e) => {
+    if (options.otelEnvFile !== undefined && e.path === '/home/tester/.claude/foundry/otel.env') return { value: options.otelEnvFile } as never
     throw new Error(`ENOENT: ${e.path}`)
   })
   on('ui.log', () => ({ value: undefined }))
@@ -599,4 +705,87 @@ test('E2E /trace surfaces auth diagnostics on 401 without leaking keys', async (
   expect(diag.text).toContain('Langfuse session query auth failed (HTTP 401)')
   expect(diag.text).not.toContain('pk-lf-test')
   expect(diag.text).not.toContain('sk-lf-test')
+})
+
+// ---------- E2E: tenant & training-eligibility stamping (failure 17) ----------
+
+type OtlpSpan = { name: string; attributes: Array<{ key: string; value: Record<string, unknown> }> }
+const LANGFUSE_ENV = { HOME: '/home/tester', LANGFUSE_BASE_URL: 'https://lf.example.com', LANGFUSE_PUBLIC_KEY: 'pk-lf-test-1234', LANGFUSE_SECRET_KEY: 'sk-lf-test-5678' }
+
+async function exportOneTurn($: Parameters<Parameters<typeof test>[1]>[0], on: On, options: HarnessOptions) {
+  const { fetches, clock } = setupTelemetryHarness(on, options)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'list ontologies', turnId: 'turn-tenancy' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'done', usage: { input_tokens: 1, output_tokens: 1, model: 'claude-sonnet-4-6' } } as never)
+  await clock.settle()
+  const posts = fetches.filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+  expect(posts).toHaveLength(1)
+  const spans = JSON.parse(posts[0]!.body!).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+  const attrs = (span: OtlpSpan) => Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.boolValue ?? a.value.intValue]))
+  const root = spans.find(span => span.name === 'claude-foundry turn')!
+  return { root: attrs(root), children: spans.filter(span => span !== root).map(attrs), body: posts[0]!.body! }
+}
+
+test('E2E tenancy: no FOUNDRY_TRACE_* set stamps the root fail-closed as client-prod', async ($, on) => {
+  const { root, children } = await exportOneTurn($, on, {})
+  expect(root['langfuse.environment']).toBe('client-prod')
+  expect(root['foundry.tenant_class']).toBe('client')
+  expect(root['foundry.training_eligible']).toBe(false)
+  expect(root['foundry.profile']).toBe('acme')
+  expect(root['foundry.approval_mode']).toBe('yolo')
+  expect(typeof root['foundry.harness_version']).toBe('string')
+  expect(String(root['foundry.harness_version'])).not.toBe('')
+  expect(children.length).toBeGreaterThan(0)
+  for (const child of children) expect(child['langfuse.environment']).toBe('client-prod')
+})
+
+test('E2E tenancy: a profile on the sandbox allowlist is zap-sandbox and training-eligible', async ($, on) => {
+  const { root, children } = await exportOneTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: 'other,acme' } })
+  expect(root['langfuse.environment']).toBe('zap-sandbox')
+  expect(root['foundry.tenant_class']).toBe('internal-sandbox')
+  expect(root['foundry.training_eligible']).toBe(true)
+  expect(root['foundry.profile']).toBe('acme')
+  for (const child of children) expect(child['langfuse.environment']).toBe('zap-sandbox')
+})
+
+test('E2E tenancy: an unlisted profile stays client even with FOUNDRY_TRACE_ENV=zap-sandbox', async ($, on) => {
+  const { root } = await exportOneTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'zap-sandbox', FOUNDRY_TRACE_SANDBOX_PROFILES: 'other' } })
+  expect(root['langfuse.environment']).toBe('client-prod')
+  expect(root['foundry.training_eligible']).toBe(false)
+})
+
+test('E2E tenancy: FOUNDRY_TRACE_ENV=eval marks the run eval and training-eligible', async ($, on) => {
+  const { root } = await exportOneTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'eval' } })
+  expect(root['langfuse.environment']).toBe('eval')
+  expect(root['foundry.tenant_class']).toBe('eval')
+  expect(root['foundry.training_eligible']).toBe(true)
+})
+
+test('E2E tenancy: FOUNDRY_TRACE_ENV=client-prod beats the allowlist', async ($, on) => {
+  const { root } = await exportOneTurn($, on, { env: { ...LANGFUSE_ENV, FOUNDRY_TRACE_ENV: 'client-prod', FOUNDRY_TRACE_SANDBOX_PROFILES: 'acme' } })
+  expect(root['langfuse.environment']).toBe('client-prod')
+  expect(root['foundry.tenant_class']).toBe('client')
+  expect(root['foundry.training_eligible']).toBe(false)
+})
+
+test('E2E tenancy: otel.env supplies the tenancy keys when the environment has none', async ($, on) => {
+  const otelEnvFile = [
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces',
+    'FOUNDRY_TRACE_SANDBOX_PROFILES="acme"',
+  ].join('\n')
+  const { root } = await exportOneTurn($, on, { env: { HOME: '/home/tester' }, otelEnvFile })
+  expect(root['langfuse.environment']).toBe('zap-sandbox')
+  expect(root['foundry.training_eligible']).toBe(true)
+})
+
+test('E2E tenancy: otel.env cannot relabel a run the environment declared client-prod', async ($, on) => {
+  const otelEnvFile = [
+    'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://lf.example.com/api/public/otel/v1/traces',
+    'FOUNDRY_TRACE_ENV=eval',
+    'FOUNDRY_TRACE_SANDBOX_PROFILES=acme',
+  ].join('\n')
+  const { root } = await exportOneTurn($, on, { env: { HOME: '/home/tester', FOUNDRY_TRACE_ENV: 'client-prod' }, otelEnvFile })
+  expect(root['langfuse.environment']).toBe('client-prod')
+  expect(root['foundry.training_eligible']).toBe(false)
 })

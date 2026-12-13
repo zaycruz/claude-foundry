@@ -21,6 +21,8 @@ export const TRACE_ENV_KEYS: readonly string[] = [
   'OTEL_SERVICE_NAME',
   'OTEL_RESOURCE_ATTRIBUTES',
   'FOUNDRY_OTEL_REDACT_DOMAINS',
+  'FOUNDRY_TRACE_ENV',
+  'FOUNDRY_TRACE_SANDBOX_PROFILES',
 ]
 
 /**
@@ -123,6 +125,51 @@ export function resourceAttributes(env: TraceEnv, profile: string | null): Recor
     'agent.harness': 'claude-code',
     ...(profile ? { 'palantir.agent.profile': profile } : {}),
   }
+}
+
+export type TraceEnvironment = 'zap-sandbox' | 'client-prod' | 'eval'
+export type TenantClass = 'internal-sandbox' | 'client' | 'eval'
+export type TraceTenancy = {
+  environment: TraceEnvironment
+  profile: string
+  tenantClass: TenantClass
+  trainingEligible: boolean
+}
+
+/** The fail-closed answer: a trace nobody vouched for is client data and never training data. */
+export const CLIENT_TENANCY: Omit<TraceTenancy, 'profile'> = { environment: 'client-prod', tenantClass: 'client', trainingEligible: false }
+
+/** FOUNDRY_TRACE_SANDBOX_PROFILES: profile names, comma- or space-separated; exact, case-sensitive, no wildcards. */
+export function sandboxProfiles(raw: string | undefined): Set<string> {
+  return new Set(
+    (raw ?? '')
+      .split(/[\s,]+/)
+      .map(name => name.trim())
+      .filter(name => name !== '' && !/[*?]/.test(name)),
+  )
+}
+
+/**
+ * Which tenant a trace belongs to, and whether it may be used for training.
+ * Fail-closed: anything not explicitly matched below is client-prod, client,
+ * not training-eligible.
+ *  - FOUNDRY_TRACE_ENV=client-prod wins over everything, the allowlist included.
+ *  - FOUNDRY_TRACE_ENV=eval marks an eval run.
+ *  - zap-sandbox needs the active profile in FOUNDRY_TRACE_SANDBOX_PROFILES, with
+ *    FOUNDRY_TRACE_ENV unset or zap-sandbox; FOUNDRY_TRACE_ENV=zap-sandbox alone
+ *    is not enough, so a stray variable cannot relabel a client profile.
+ *  - Any other FOUNDRY_TRACE_ENV value is client-prod.
+ * Training-eligible exactly when the environment is zap-sandbox or eval.
+ */
+export function classifyTrace(env: TraceEnv, profile: string | null | undefined): TraceTenancy {
+  const name = profile?.trim() || ''
+  const shown = name || 'unset'
+  const declared = env.FOUNDRY_TRACE_ENV?.trim().toLowerCase() ?? ''
+  if (declared === 'eval') return { environment: 'eval', profile: shown, tenantClass: 'eval', trainingEligible: true }
+  if ((declared === '' || declared === 'zap-sandbox') && name !== '' && sandboxProfiles(env.FOUNDRY_TRACE_SANDBOX_PROFILES).has(name)) {
+    return { environment: 'zap-sandbox', profile: shown, tenantClass: 'internal-sandbox', trainingEligible: true }
+  }
+  return { ...CLIENT_TENANCY, profile: shown }
 }
 
 /** The Langfuse public API base for a trace URL that ends in /api/public/otel/v1/traces; null for other collectors. */
@@ -1037,6 +1084,9 @@ export type TurnSummaryParams = {
   fdeBranchRid?: string
   fdeGoal?: string
   redact?: readonly RegExp[]
+  /** From classifyTrace; when absent the root is stamped fail-closed (client-prod, not training-eligible). */
+  tenancy?: TraceTenancy
+  harnessVersion: string
 }
 
 export function buildTurnAttributes(params: TurnSummaryParams): Record<string, string | number | boolean | string[]> {
@@ -1103,6 +1153,15 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
   if (params.fdeBranchRid) attributes['foundry.fde.branch'] = redactString(params.fdeBranchRid, extra)
   if (params.fdeGoal) attributes['foundry.fde.goal'] = redactString(params.fdeGoal, extra)
   if (hasError) attributes['langfuse.observation.level'] = 'ERROR'
+
+  // Tenant and training eligibility, on every root: set last so nothing above can overwrite them.
+  const tenancy = params.tenancy ?? { ...CLIENT_TENANCY, profile: 'unset' }
+  const trainingEligible = tenancy.trainingEligible === true && (tenancy.environment === 'zap-sandbox' || tenancy.environment === 'eval')
+  attributes['langfuse.environment'] = tenancy.environment
+  attributes['foundry.profile'] = tenancy.profile || 'unset'
+  attributes['foundry.tenant_class'] = tenancy.tenantClass
+  attributes['foundry.training_eligible'] = trainingEligible
+  attributes['foundry.harness_version'] = params.harnessVersion
 
   return attributes
 }

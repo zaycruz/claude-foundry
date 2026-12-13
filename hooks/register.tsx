@@ -133,6 +133,7 @@ import {
 import {
   buildToolSpan,
   buildTurnAttributes,
+  classifyTrace,
   domainPatterns,
   hostPattern,
   langfuseApiBase,
@@ -618,7 +619,7 @@ async function xdgConfigHome($: EngineInterface): Promise<string> {
 // file (~/.claude/foundry/otel.env, which Claude cannot write) sourced in a
 // subprocess; keys and headers stay in the mod's memory and are never shown.
 // Tracing never changes a gate outcome and never blocks a turn.
-type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string }
+type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv }
 type TurnTrace = {
   traceId: string
   rootSpanId: string
@@ -700,6 +701,8 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     OTEL_SERVICE_NAME: read(await $.env.get('OTEL_SERVICE_NAME')),
     OTEL_RESOURCE_ATTRIBUTES: read(await $.env.get('OTEL_RESOURCE_ATTRIBUTES')),
     FOUNDRY_OTEL_REDACT_DOMAINS: read(await $.env.get('FOUNDRY_OTEL_REDACT_DOMAINS')),
+    FOUNDRY_TRACE_ENV: read(await $.env.get('FOUNDRY_TRACE_ENV')),
+    FOUNDRY_TRACE_SANDBOX_PROFILES: read(await $.env.get('FOUNDRY_TRACE_SANDBOX_PROFILES')),
   }
   for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
   let source = 'environment'
@@ -714,7 +717,10 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     const path = `${home}/.claude/foundry/otel.env`
     const fromFile = await traceEnvFromFile($, path).catch(() => null)
     if (fromFile === null) return
+    // The tenancy keys keep the environment's value over the file's: the file must not relabel a client run.
+    const declared = { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES }
     Object.assign(env, fromFile)
+    for (const [key, value] of Object.entries(declared)) if (value !== undefined) env[key] = value
     source = '~/.claude/foundry/otel.env'
   }
   const config = traceConfig(env)
@@ -728,6 +734,7 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     redact: domainPatterns(env.FOUNDRY_OTEL_REDACT_DOMAINS),
     everyTurn: (env.FOUNDRY_OTEL ?? '').toLowerCase() === 'all',
     source,
+    tenancyEnv: { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES },
   }
   $.ui.log(`foundry: tracing to ${config.host}`, { to: 'debug' })
   tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
@@ -828,6 +835,11 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
   if (tracing === null || turn === undefined || !(turn.touched || tracing.everyTurn || fde !== null)) return
   const sessionId = await $.session.id().catch(() => 'unknown')
   const mode = await approvalMode($).catch(() => undefined)
+  // Classified per turn against the profile active now: a mid-session switch to a client profile is client data from then on.
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  const tenancy = classifyTrace(tracing.tenancyEnv, profile)
   const redact = activeRedactPatterns()
   const rootAttributes = buildTurnAttributes({
     key,
@@ -841,6 +853,8 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     fdeBranchRid: fde?.branchRid,
     fdeGoal: fde?.goal,
     redact,
+    tenancy,
+    harnessVersion: PLUGIN_VERSION,
   })
   const root: SpanRecord = {
     spanId: turn.rootSpanId,
@@ -855,6 +869,8 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
   if (prompt) root.attributes['langfuse.observation.input'] = prompt
   if (output) root.attributes['langfuse.observation.output'] = output
   const spans = [root, ...turn.spans]
+  // Langfuse reads the environment per observation; children carry the root's so none lands in 'default'.
+  for (const span of turn.spans) span.attributes['langfuse.environment'] = tenancy.environment
   const counted = usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; model?: string } | undefined
   if (counted?.model) {
     spans.push({
@@ -865,6 +881,7 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
       endMs,
       attributes: {
         'langfuse.observation.type': 'generation',
+        'langfuse.environment': tenancy.environment,
         'gen_ai.request.model': counted.model,
         'langfuse.observation.model.name': counted.model,
         'langfuse.observation.usage_details': JSON.stringify({
