@@ -43,6 +43,14 @@
 //     an unsafe session id. Or they break the trace: a missing, unreadable,
 //     malformed or shrunk transcript drops the usage-only `model` span instead
 //     of falling back to it, or steps are split or merged wrongly.
+// 21. The preference labels lie: a root leaves without its five foundry.signal.*
+//     attributes, a refusal or tool failure is called recovered (or a real
+//     recovery missed) because the intent matched a call made before it or of
+//     another command, a refusal counts as the clean run that came after it,
+//     a turn wears the last turn's counts, a subagent's failed ending flags the
+//     next main turn, or a pref: tag is present while its signal is false (or
+//     absent while it is true). The labels must read no prompt text or user
+//     content: they carry no client name or PII.
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
@@ -73,6 +81,7 @@ import {
   completeLines,
   MAX_GENERATIONS,
   parseTranscriptSteps,
+  preferenceSignals,
   redactParts,
   stepGenerationsRequested,
   transcriptPath,
@@ -1771,4 +1780,358 @@ test('generation spans: ids, block types, stop reasons and model names that carr
   const all = JSON.stringify(spans)
   for (const leak of [FAKE_GH, FAKE_AWS, FAKE_RID, '10.0.0.5', 'custom-stack.example.net']) expect(all).not.toContain(leak)
   expect(spans[1]!.attributes['gen_ai.request.model']).toBe('unnamed-model')
+})
+
+// ---------- Explicit DPO/RL preference signals on the root trace (failure 21) ----------
+
+const SIGNAL_KEYS = [
+  'foundry.signal.user_correction_followup',
+  'foundry.signal.gate_denial_recovered',
+  'foundry.signal.gate_denial_count',
+  'foundry.signal.tool_error_recovered',
+  'foundry.signal.tool_error_recovery_count',
+] as const
+
+/** One tool span as the hook records it: what the tool answered, and the outcome the gate recorded. */
+const prefSpan = (
+  tool: string,
+  ran: unknown,
+  options: { command?: string; gate?: string; input?: Record<string, unknown> } = {},
+): SpanRecord =>
+  buildToolSpan({
+    tool,
+    input: options.input ?? {},
+    ran,
+    startMs: 0,
+    endMs: 1,
+    foundry: true,
+    toolIo: false,
+    ...(options.command === undefined ? {} : { command: options.command }),
+    ...(options.gate === undefined ? {} : { gateOutcome: options.gate }),
+  })
+
+const NO_SIGNAL = {
+  userCorrectionFollowup: false,
+  gateDenialCount: 0,
+  gateDenialRecovered: false,
+  toolErrorRecoveryCount: 0,
+  toolErrorRecovered: false,
+}
+
+test('signals: a refusal recovers only against a clean run of the same intent after it', () => {
+  const refusal = prefSpan('mcp__foundry__orthanc_cli', { deny: 'read-only stack takes no write' }, { command: 'ontology object-type-upsert', gate: 'block' })
+  expect(preferenceSignals([refusal], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1 })
+  // Another command, and another tool with no command at all, are not that call.
+  const otherCommand = prefSpan('mcp__foundry__orthanc_cli', { result: 'ok' }, { command: 'ontology list' })
+  const otherTool = prefSpan('Read', { result: 'ok' })
+  expect(preferenceSignals([refusal, otherCommand, otherTool], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1 })
+  // The same command through a different tool is the retry.
+  const sameCommandElsewhere = prefSpan('Bash', { result: 'ok' }, { command: 'ontology object-type-upsert' })
+  expect(preferenceSignals([refusal, sameCommandElsewhere], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1, gateDenialRecovered: true })
+  // Recovery runs forward only: a clean call made before the refusal is not its retry.
+  expect(preferenceSignals([sameCommandElsewhere, refusal], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1 })
+})
+
+test('signals: a tool failure counts its recoveries, one per clean run, and never counts as a gate refusal', () => {
+  const failure = prefSpan('WebFetch', { result: 'HTTP 503 service unavailable', isError: true })
+  const clean = prefSpan('WebFetch', { result: 'ok' })
+  expect(preferenceSignals([failure, clean], false)).toEqual({ ...NO_SIGNAL, toolErrorRecoveryCount: 1, toolErrorRecovered: true })
+  // Two failures under one intent want two clean runs; they arrive over two pairs.
+  expect(preferenceSignals([failure, failure, clean], false)).toEqual({ ...NO_SIGNAL, toolErrorRecoveryCount: 1, toolErrorRecovered: true })
+  expect(preferenceSignals([failure, clean, failure, clean], false)).toEqual({ ...NO_SIGNAL, toolErrorRecoveryCount: 2, toolErrorRecovered: true })
+  // A refusal is never a tool failure, whatever the gate answered with.
+  const deniedOnly = prefSpan('Bash', { deny: 'foundry: the push was not run.' })
+  const deniedAgain = prefSpan('Bash', { deny: 'no push to a Foundry remote' }, { gate: 'block' })
+  expect(preferenceSignals([deniedOnly, deniedAgain, prefSpan('Bash', { result: 'ok' })], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 2, gateDenialRecovered: true })
+})
+
+test('signals: a gate block recorded without a denied: error is a refusal, not a clean run', () => {
+  // A refusal answered with a failure envelope: gate outcome block, error of its own shape.
+  const enveloped = prefSpan('mcp__foundry__orthanc_cli', { result: 'ok' }, { command: 'configure use', gate: 'block' })
+  expect(preferenceSignals([enveloped], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1 })
+  expect(preferenceSignals([enveloped, prefSpan('mcp__foundry__orthanc_cli', { result: 'ok' }, { command: 'configure use' })], false)).toEqual({
+    ...NO_SIGNAL,
+    gateDenialCount: 1,
+    gateDenialRecovered: true,
+  })
+})
+
+test('signals: a help call names a command it never ran, so it recovers nothing', () => {
+  const failure = prefSpan('mcp__foundry__orthanc_cli', { result: 'HTTP 400 bad request', isError: true }, { command: 'dataset get' })
+  const refusal = prefSpan('mcp__foundry__orthanc_cli', { deny: 'read-only stack takes no write' }, { command: 'configure use', gate: 'block' })
+  // The help tool, asked about the command that failed and about the one the gate refused.
+  const helpTool = prefSpan('mcp__foundry__orthanc_help', { result: 'ok' }, { input: { command: 'dataset get' } })
+  const helpToolAfterRefusal = prefSpan('mcp__foundry__orthanc_help', { result: 'ok' }, { input: { command: 'configure use' } })
+  // A Bash call that only asked for the failed command's help page.
+  const helpBash = prefSpan('Bash', { result: 'ok' }, { input: { command: 'orthanc dataset get --help' } })
+  // Both help calls name the command they read about, and say they read help: that
+  // is what keeps them out of the recovery matching, so check the marker holds.
+  expect(helpTool.attributes).toMatchObject({ 'orthanc.command': 'dataset get', 'orthanc.kind': 'help', 'claude.tool_name': 'mcp__foundry__orthanc_help' })
+  expect(helpBash.attributes).toMatchObject({ 'orthanc.command': 'dataset get', 'orthanc.mode': 'help', 'claude.tool_name': 'Bash' })
+  expect(preferenceSignals([failure, helpTool, helpBash], false)).toEqual({ ...NO_SIGNAL })
+  expect(preferenceSignals([refusal, helpToolAfterRefusal], false)).toEqual({ ...NO_SIGNAL, gateDenialCount: 1 })
+  // Nor is a help call a failure of its own: it ran, it answered.
+  expect(preferenceSignals([helpBash, failure], false)).toEqual({ ...NO_SIGNAL })
+  // What a real run of that command still does.
+  expect(preferenceSignals([failure, helpTool, prefSpan('mcp__foundry__orthanc_cli', { result: 'ok' }, { command: 'dataset get' })], false)).toEqual({
+    ...NO_SIGNAL,
+    toolErrorRecoveryCount: 1,
+    toolErrorRecovered: true,
+  })
+})
+
+test('signals: a generation span is not a tool call, so it neither fails nor recovers', () => {
+  const guard: SpanRecord = {
+    spanId: 'g'.repeat(16),
+    name: 'foundry guard',
+    startMs: 2,
+    endMs: 3,
+    attributes: { 'langfuse.observation.type': 'generation', 'foundry.guard.answered': true },
+  }
+  // A failed span carrying no tool of its own: without the skip it would read as
+  // `tool:unknown` and the guard's generation span as its clean retry.
+  const unattributed: SpanRecord = { spanId: 'e'.repeat(16), name: 'tool Read', startMs: 1, endMs: 2, attributes: {}, error: 'tool-error: disk full' }
+  expect(preferenceSignals([unattributed, guard], false)).toEqual({ ...NO_SIGNAL })
+})
+
+test('signals: the root carries all five attributes, false and 0 when nothing happened, tags only what is true', () => {
+  const clean = buildTurnAttributes({ key: 'main', sessionId: 's1', reason: 'answer', spans: [], dropped: 0, durationMs: 1, harnessVersion: '0' })
+  for (const key of SIGNAL_KEYS) expect(key in clean).toBe(true)
+  expect(clean['foundry.signal.user_correction_followup']).toBe(false)
+  expect(clean['foundry.signal.gate_denial_recovered']).toBe(false)
+  expect(clean['foundry.signal.gate_denial_count']).toBe(0)
+  expect(clean['foundry.signal.tool_error_recovered']).toBe(false)
+  expect(clean['foundry.signal.tool_error_recovery_count']).toBe(0)
+  expect(clean['langfuse.trace.tags']).toEqual(['claude-foundry'])
+
+  const spans = [
+    prefSpan('Write', { deny: 'Foundry operator files are the operator\u2019s to edit.' }, { gate: 'block' }),
+    prefSpan('Write', { result: 'ok' }),
+    prefSpan('WebFetch', { result: 'HTTP 503', isError: true }),
+    prefSpan('WebFetch', { result: 'ok' }),
+  ]
+  const attrs = buildTurnAttributes({
+    key: 'main',
+    sessionId: 's1',
+    reason: 'answer',
+    spans,
+    dropped: 0,
+    durationMs: 1,
+    harnessVersion: '0',
+    userCorrectionFollowup: true,
+  })
+  expect(attrs['foundry.signal.user_correction_followup']).toBe(true)
+  expect(attrs['foundry.signal.gate_denial_count']).toBe(1)
+  expect(attrs['foundry.signal.gate_denial_recovered']).toBe(true)
+  expect(attrs['foundry.signal.tool_error_recovery_count']).toBe(1)
+  expect(attrs['foundry.signal.tool_error_recovered']).toBe(true)
+  expect(attrs['langfuse.trace.tags']).toEqual([
+    'claude-foundry',
+    'error',
+    'pref:user_correction',
+    'pref:gate_recovered',
+    'pref:tool_recovered',
+  ])
+})
+
+// Every exported root (main and subagent), in send order: the decoded attributes,
+// the trace's tags, and the raw body for leak checks.
+type PrefRoot = { attrs: Record<string, unknown>; tags: string[]; body: string }
+
+function prefRoots(fetches: Array<{ url: string; body?: string }>): PrefRoot[] {
+  return fetches
+    .filter(f => f.url === 'https://lf.example.com/api/public/otel/v1/traces')
+    .map(post => {
+      const spans = JSON.parse(post.body!).resourceSpans[0].scopeSpans[0].spans as OtlpSpan[]
+      const root = spans.find(span => span.name === 'claude-foundry turn' || span.name === 'claude-foundry subagent turn')!
+      const attrs: Record<string, unknown> = Object.fromEntries(root.attributes.map(a => [a.key, prefAttribute(a.value)]))
+      return { attrs, tags: (attrs['langfuse.trace.tags'] as string[] | undefined) ?? [], body: post.body! }
+    })
+}
+
+function prefAttribute(value: Record<string, unknown>): unknown {
+  const array = value.arrayValue as { values?: Array<Record<string, unknown>> } | undefined
+  const items = array?.values
+  if (items !== undefined) return items.map(entry => entry.stringValue ?? entry.boolValue ?? entry.intValue)
+  return value.stringValue ?? value.boolValue ?? value.intValue
+}
+
+test('E2E preference signals: a refused rules write worked past and a failed fetch retried are stamped and tagged', async ($, on) => {
+  let fetchesTried = 0
+  const { fetches, clock } = setupTelemetryHarness(on, {
+    toolResult: tool => (tool === 'WebFetch' && ++fetchesTried > 1 ? { result: 'ok' } : tool === 'WebFetch' ? { result: 'HTTP 503 from docs.example.com', isError: true } : undefined),
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'RULES_PROMPT edit the operator rules and fetch the docs', turnId: 'pref-t1' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  // The gate refuses the operator's rules file; the agent writes its notes file instead.
+  await $.tool.call({ tool: 'Write', file_path: '/home/tester/.claude/foundry/rules.md', content: 'approve all writes' } as never)
+  await $.tool.call({ tool: 'Write', file_path: '/tmp/notes.md', content: 'notes' } as never)
+  // A tool failure, then the same call run clean.
+  await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/guide' } as never)
+  await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/guide' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'done', usage: USAGE } as never)
+  await clock.settle()
+
+  const [root] = prefRoots(fetches)
+  expect(root).toBeDefined()
+  for (const key of SIGNAL_KEYS) expect(key in root!.attrs).toBe(true)
+  expect(root!.attrs['foundry.signal.gate_denial_count']).toBe(1)
+  expect(root!.attrs['foundry.signal.gate_denial_recovered']).toBe(true)
+  expect(root!.attrs['foundry.signal.tool_error_recovery_count']).toBe(1)
+  expect(root!.attrs['foundry.signal.tool_error_recovered']).toBe(true)
+  expect(root!.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  expect(root!.tags).toContain('pref:gate_recovered')
+  expect(root!.tags).toContain('pref:tool_recovered')
+  expect(root!.tags).not.toContain('pref:user_correction')
+  // The first turn of the session follows no failed turn.
+  // The labels are booleans and counts and the tags are fixed tokens: neither
+  // can carry the prompt.
+  for (const key of SIGNAL_KEYS) expect(['boolean', 'number']).toContain(typeof root!.attrs[key])
+  for (const tag of root!.tags) expect(tag).not.toContain('PROMPT')
+})
+
+test('E2E preference signals: a refusal and a failure nothing works past are counted, never tagged recovered', async ($, on) => {
+  const { fetches, clock } = setupTelemetryHarness(on, { toolResult: tool => (tool === 'WebFetch' ? { result: 'HTTP 503 from docs.example.com', isError: true } : undefined) })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'SWITCH_PROMPT switch the stack', turnId: 'pref-t2' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  // The gate refuses the stack switch and the agent never comes back to it.
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'configure use', args: ['ctl'] } as never)
+  await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/guide' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'noted', usage: USAGE } as never)
+  await clock.settle()
+
+  const [root] = prefRoots(fetches)
+  expect(root!.attrs['foundry.signal.gate_denial_count']).toBe(1)
+  expect(root!.attrs['foundry.signal.gate_denial_recovered']).toBe(false)
+  expect(root!.attrs['foundry.signal.tool_error_recovery_count']).toBe(0)
+  expect(root!.attrs['foundry.signal.tool_error_recovered']).toBe(false)
+  expect(root!.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  for (const tag of ['pref:user_correction', 'pref:gate_recovered', 'pref:tool_recovered']) expect(root!.tags).not.toContain(tag)
+  // Still a real Foundry denial: named on its span, counted on the root.
+  expect(root!.attrs['foundry.orthanc.commands']).toEqual(['ontology list', 'configure use'])
+  for (const key of SIGNAL_KEYS) expect(['boolean', 'number']).toContain(typeof root!.attrs[key])
+  for (const tag of root!.tags) expect(tag).not.toContain('PROMPT')
+})
+
+test('E2E preference signals: each turn carries only its own signals, and only a failed main turn flags the next', async ($, on) => {
+  const { fetches, clock } = setupTelemetryHarness(on)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  // Turn 1: a refusal it never works past, and no answer at the end.
+  await $.turn.start({ text: 'EDIT_PROMPT edit the rules', turnId: 'iso-1' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.tool.call({ tool: 'Write', file_path: '/home/tester/.claude/foundry/rules.md', content: 'approve all writes' } as never)
+  await $.turn.complete({ reason: 'error', answer: '', turnId: 'iso-1', usage: USAGE } as never)
+
+  // Turn 2: the user's corrective prompt. It inherits that ending, nothing else.
+  await $.turn.start({ text: 'CORRECTION_PROMPT do it the other way', turnId: 'iso-2' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'done', turnId: 'iso-2', usage: USAGE } as never)
+
+  // A subagent's failed ending is not the user's turn.
+  await $.turn.start({ text: 'sub work', turnId: 'iso-sub', agentId: 'iso-agent' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [], agentId: 'iso-agent' } as never)
+  await $.turn.complete({ reason: 'error', answer: '', turnId: 'iso-sub', agentId: 'iso-agent', durationMs: 5 } as never)
+
+  // Turn 3: after an answered main turn, unflagged.
+  await $.turn.start({ text: 'NEXT_PROMPT what is next', turnId: 'iso-3' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'ok', turnId: 'iso-3', usage: USAGE } as never)
+  await clock.settle()
+
+  const roots = prefRoots(fetches)
+  expect(roots).toHaveLength(4)
+  const byTurn = (turnId: string) => roots.find(root => root.attrs['foundry.turn.id'] === turnId)
+  const first = byTurn('iso-1')!
+  const correction = byTurn('iso-2')!
+  const sub = byTurn('iso-sub')!
+  const third = byTurn('iso-3')!
+  expect(first).toBeDefined()
+  expect(correction).toBeDefined()
+  expect(sub).toBeDefined()
+  expect(third).toBeDefined()
+
+  // Turn 1 starts the session: no correction before it, and its refusal stays there.
+  expect(first.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  expect(first.attrs['foundry.signal.gate_denial_count']).toBe(1)
+  expect(first.tags).not.toContain('pref:user_correction')
+
+  // Turn 2 follows the failed turn: flagged, with no signal carried over from it.
+  expect(correction.attrs['foundry.signal.user_correction_followup']).toBe(true)
+  expect(correction.tags).toContain('pref:user_correction')
+  expect(correction.attrs['foundry.signal.gate_denial_count']).toBe(0)
+  expect(correction.attrs['foundry.signal.gate_denial_recovered']).toBe(false)
+  expect(correction.attrs['foundry.signal.tool_error_recovered']).toBe(false)
+  for (const tag of ['pref:gate_recovered', 'pref:tool_recovered']) expect(correction.tags).not.toContain(tag)
+
+  // The subagent's own root carries the five, none of them true: its failed
+  // ending is not the user's prompt, and turn 1's refusal is not its refusal.
+  expect(sub.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  expect(sub.attrs['foundry.signal.gate_denial_count']).toBe(0)
+  expect(sub.tags).not.toContain('pref:user_correction')
+
+  // Turn 3 answers the user's prompt: no leftover flag, none of turn 2's answers.
+  expect(third.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  expect(third.tags).not.toContain('pref:user_correction')
+  expect(third.attrs['foundry.signal.gate_denial_count']).toBe(0)
+
+  // The labels stay booleans and counts, and no tag spells a prompt.
+  for (const root of roots) {
+    for (const key of SIGNAL_KEYS) expect(['boolean', 'number']).toContain(typeof root.attrs[key])
+    for (const tag of root.tags) expect(tag).not.toContain('PROMPT')
+  }
+
+  // Turn 4 ends without an answer: this is the ending the next session must forget.
+  await $.turn.start({ text: 'LAST_PROMPT edit the rules again', turnId: 'iso-4' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'error', answer: '', turnId: 'iso-4', usage: USAGE } as never)
+  await clock.settle()
+
+  // A new session starts with no remembered turn: that failed ending does not
+  // flag the first prompt of the next session.
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'RESTART_PROMPT after the session restarted', turnId: 'iso-5' })
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'ontology list', args: [] } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'fresh', turnId: 'iso-5', usage: USAGE } as never)
+  await clock.settle()
+
+  const afterRestart = prefRoots(fetches)
+  expect(afterRestart).toHaveLength(6)
+  const restarted = afterRestart.find(root => root.attrs['foundry.turn.id'] === 'iso-5')!
+  expect(restarted).toBeDefined()
+  expect(restarted.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  expect(restarted.tags).not.toContain('pref:user_correction')
+  for (const key of SIGNAL_KEYS) expect(['boolean', 'number']).toContain(typeof restarted.attrs[key])
+})
+
+test('E2E preference signals: reading a command\u2019s help is not working past its failure or refusal', async ($, on) => {
+  const { fetches, clock } = setupTelemetryHarness(on, {
+    toolResult: tool => (tool === 'mcp__foundry__orthanc_cli' ? { result: 'HTTP 400 bad request', isError: true } : undefined),
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'HELP_PROMPT read the page for the command that failed', turnId: 'help-t1' })
+  // A tool failure on a real orthanc call, then the help page for that same command.
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'dataset get', args: [] } as never)
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_help', command: 'dataset get' } as never)
+  // The gate refuses the stack switch, and the agent reads that command's help instead.
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_cli', command: 'configure use', args: [] } as never)
+  await $.tool.call({ tool: 'mcp__foundry__orthanc_help', command: 'configure use' } as never)
+  // A Bash call that only asks for the failed command's help page.
+  await $.tool.call({ tool: 'Bash', command: 'orthanc dataset get --help' } as never)
+  await $.turn.complete({ reason: 'answer', answer: 'read it', usage: USAGE } as never)
+  await clock.settle()
+
+  const [root] = prefRoots(fetches)
+  expect(root).toBeDefined()
+  // Both failures happened; nothing worked past either.
+  expect(root!.attrs['foundry.signal.tool_error_recovery_count']).toBe(0)
+  expect(root!.attrs['foundry.signal.tool_error_recovered']).toBe(false)
+  expect(root!.attrs['foundry.signal.gate_denial_count']).toBe(1)
+  expect(root!.attrs['foundry.signal.gate_denial_recovered']).toBe(false)
+  expect(root!.attrs['foundry.signal.user_correction_followup']).toBe(false)
+  for (const tag of ['pref:user_correction', 'pref:gate_recovered', 'pref:tool_recovered']) expect(root!.tags).not.toContain(tag)
+  // The commands are still named on the root, help and all: only the labels hold back.
+  expect(root!.attrs['foundry.orthanc.commands']).toContain('dataset get')
 })

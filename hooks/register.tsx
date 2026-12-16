@@ -652,6 +652,10 @@ type TurnTrace = {
   // gate held at its start: from its size then, to the size when the next main
   // turn started (open while none has). Its export reads that range and no other.
   transcript?: TranscriptRange
+  // Whether this main turn's prompt follows a main turn that ended without an
+  // answer (the user's correction): read once, at the turn's start, so neither
+  // a later turn's ending nor a subagent's can relabel it.
+  correctionFollowup?: boolean
 }
 type TranscriptRange = { path: string; from: number; to?: number }
 type GateNote = {
@@ -673,6 +677,10 @@ let activeHostPattern: RegExp | null = null
 let literalNote = ''
 let tracingNote = 'off: no OTLP endpoint or Langfuse keys configured'
 let lastExport: { traceId: string; status: string; atMs: number; error?: string } | null = null
+// The last main turn's ending, read by the next main turn when it starts: only
+// a main turn answers the user, only the last one counts, and a fresh session
+// starts with none. undefined until one has ended.
+let mainTurnAnswered: boolean | undefined = undefined
 let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
 let guardStats = emptyGuardStats()
 const turnTraces = new Map<string, TurnTrace>()
@@ -908,6 +916,10 @@ function rememberPrompt(key: string, text: string, gate: { allowed: boolean; pro
 async function noteTurnStart($: EngineInterface, key: string, text: string, nowMs: number, turnId?: string): Promise<void> {
   const turn = startTurn(key, text, nowMs, turnId)
   if (tracing === null) return
+  // The correction signal for this prompt, decided here and kept on the turn:
+  // the last main turn ended without an answer, so this one follows the user's
+  // steer. A subagent's turn is not the user's prompt: it never carries it.
+  if (key === 'main') turn.correctionFollowup = mainTurnAnswered === false
   if (key === 'main' && tracing.stepGenerations) await noteTranscriptStart($, turn).catch(() => undefined)
   if (!tracing.fullIo) return
   const gate = await fullIoGate($)
@@ -989,6 +1001,10 @@ type TurnEnd = { answer: string; usage: unknown; reason: string; endMs: number; 
 
 async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promise<void> {
   const { answer, usage, reason, endMs } = end
+  // What the next main turn's correction flag reads, recorded before any await:
+  // a turn that ended without an answer sent the user back in to steer. A
+  // subagent's ending is not the user's turn, so it leaves the next one alone.
+  if (key === 'main') mainTurnAnswered = reason === 'answer'
   let turn = turnTraces.get(key)
   turnTraces.delete(key)
   // A subagent turn whose start no hook heard (held past its bound, or a fork)
@@ -1031,6 +1047,8 @@ async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promis
     tenancy,
     harnessVersion: PLUGIN_VERSION,
     fullIo,
+    // The flag this turn read at its own start: never recomputed at export.
+    userCorrectionFollowup: turn.correctionFollowup === true,
   })
   const root: SpanRecord = {
     spanId: turn.rootSpanId,
@@ -2416,6 +2434,7 @@ export const register: Register = on => {
     subagentPrompts.clear()
     foundryAgents.clear()
     lastExport = null
+    mainTurnAnswered = undefined
     sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
     guardStats = emptyGuardStats()
     activeHostPattern = null

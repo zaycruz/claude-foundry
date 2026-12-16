@@ -532,6 +532,8 @@ export type BashOrthancCall = {
   hasWait: boolean
   hasNoWait: boolean
   hasForce: boolean
+  /** The call asked orthanc for help (`--help`, `-h`) rather than running it. */
+  hasHelp?: boolean
 }
 
 const SHELL_WRAPPERS = new Set(['env', 'command', 'nohup', 'exec', 'sudo', 'time', 'nice', 'xargs'])
@@ -700,8 +702,9 @@ export function parseBashOrthancCommands(commandLine: string, knownPaths?: Reado
         }
       }
     }
+    const asksHelp = hasFlag(tail, ['--help', '-h'])
     if (!path && subwords.length > 0) path = subwords.slice(0, 3).join(' ')
-    if (!path && hasFlag(tail, ['--help', '-h'])) path = 'help'
+    if (!path && asksHelp) path = 'help'
     if (!path && hasFlag(tail, ['--version', '-V'])) path = 'version'
     const group = path.split(' ')[0] || undefined
     if (!group) continue
@@ -715,6 +718,7 @@ export function parseBashOrthancCommands(commandLine: string, knownPaths?: Reado
       hasWait: hasFlag(tail, ['--wait']),
       hasNoWait: hasFlag(tail, ['--no-wait']),
       hasForce: hasFlag(tail, ['--force']),
+      ...(asksHelp ? { hasHelp: true } : {}),
     })
   }
   return calls
@@ -814,7 +818,9 @@ export function extractOrthancInvocation(
         hasWait: calls.some(c => c.hasWait),
         hasNoWait: calls.some(c => c.hasNoWait),
         hasForce: calls.some(c => c.hasForce),
-        ...(hasDryRun ? { intendedMode: 'plan' as const } : hasApply ? { intendedMode: 'apply' as const } : {}),
+        // A Bash call that only asked for help names it as help, the same way the
+        // help tool does, so a later reader can tell a help call from a run.
+        ...(hasDryRun ? { intendedMode: 'plan' as const } : hasApply ? { intendedMode: 'apply' as const } : calls.some(c => c.hasHelp) ? { intendedMode: 'help' as const } : {}),
       }
     }
   }
@@ -1163,6 +1169,106 @@ export function buildToolSpan(params: ToolSpanInput): SpanRecord {
   }
 }
 
+// ---------- Explicit DPO/RL preference signals on the root trace ----------
+//
+// A training pipeline wants the turn's outcome labelled instead of guessed
+// from prompt text. These five attributes say whose prompt followed a failed
+// turn, how often the gate refused, and which refusals and tool failures the
+// turn worked past: computed from the trace's own tool spans plus one flag the
+// session recorded at the turn's start, reading no prompt text and no user
+// content, so the labels can carry no client name or other PII by construction.
+
+/** What a root trace says about the turn's preference signals. */
+export type PreferenceSignals = {
+  /** The turn's prompt follows a main turn that ended without an answer. */
+  userCorrectionFollowup: boolean
+  /** Calls this turn the gate refused (a block record, or a denial's own error). */
+  gateDenialCount: number
+  /** At least one of those refusals was run again the same way, clean, later in the turn. */
+  gateDenialRecovered: boolean
+  /** Tool failures (not gate refusals) a clean run of the same thing followed. */
+  toolErrorRecoveryCount: number
+  toolErrorRecovered: boolean
+}
+
+/** A span the gate refused: a block recorded on the span, or the refusal the
+ * gate denied with. A refusal answered with a failure envelope (binary changed,
+ * wait over the timer) carries no `denied:` error and still reads as a refusal. */
+function isGateDenial(span: SpanRecord): boolean {
+  if (span.attributes['foundry.gate.outcome'] === 'block') return true
+  return span.error !== undefined && span.error.startsWith('denied:')
+}
+
+/** What a span attempted, to match a retry to the failure it retried: the
+ * Orthanc command when one is named (the same command through another tool
+ * matches, a different one does not), the tool when none is (a refused Write
+ * has no command, so only another call of that tool matches). */
+function intentOf(span: SpanRecord): string {
+  const command = span.attributes['orthanc.command']
+  if (typeof command === 'string' && command !== '') return `command:${command}`
+  const tool = span.attributes['claude.tool_name']
+  return typeof tool === 'string' && tool !== '' ? `tool:${tool}` : 'tool:unknown'
+}
+
+type Failure = { intent: string; recovered: boolean }
+
+/** The earliest failure of the same intent still waiting for it: this clean
+ * span is that run retrying, so one clean span works past one failure. */
+function recoverOne(failures: Failure[], intent: string): boolean {
+  const found = failures.find(failure => !failure.recovered && failure.intent === intent)
+  if (found === undefined) return false
+  found.recovered = true
+  return true
+}
+
+/** A call that only read help. It asks about a command, it does not run it: reading
+ * a command's page after the command failed is not working past the failure. */
+function isHelpSpan(span: SpanRecord): boolean {
+  return (
+    span.attributes['claude.tool_name'] === 'mcp__foundry__orthanc_help' ||
+    span.attributes['orthanc.kind'] === 'help' ||
+    span.attributes['orthanc.mode'] === 'help'
+  )
+}
+
+/**
+ * The turn's preference signals, from its root's spans in time order and the
+ * one flag the session recorded when the turn started. Order is what makes a
+ * clean run the retry: it works past failures already behind it, never ahead of
+ * it, and one failure per clean run. Only tool spans count, and a help call is
+ * never the run that recovers a failure: the guard's own verdicts are not tool
+ * calls, and reading a command's help is not running it.
+ */
+export function preferenceSignals(spans: readonly SpanRecord[], userCorrectionFollowup: boolean): PreferenceSignals {
+  const refusals: Failure[] = []
+  const failures: Failure[] = []
+  let gateDenialRecovered = false
+  let toolErrorRecoveryCount = 0
+  for (const span of spans) {
+    // Generation spans (step and guard records) are not tool calls: they run no
+    // command and must not read as the clean run that recovers a failure.
+    const observation = span.attributes['langfuse.observation.type']
+    if (typeof observation === 'string' && observation !== 'tool') continue
+    if (isHelpSpan(span)) continue
+    // A refusal with no error of its own still failed; it is not its own retry.
+    const refusedOrFailed = span.error !== undefined || isGateDenial(span)
+    if (!refusedOrFailed) {
+      const intent = intentOf(span)
+      if (recoverOne(refusals, intent)) gateDenialRecovered = true
+      if (recoverOne(failures, intent)) toolErrorRecoveryCount += 1
+      continue
+    }
+    ;(isGateDenial(span) ? refusals : failures).push({ intent: intentOf(span), recovered: false })
+  }
+  return {
+    userCorrectionFollowup,
+    gateDenialCount: refusals.length,
+    gateDenialRecovered,
+    toolErrorRecoveryCount,
+    toolErrorRecovered: toolErrorRecoveryCount > 0,
+  }
+}
+
 export type TurnSummaryParams = {
   key: string
   turnId?: string
@@ -1180,6 +1286,8 @@ export type TurnSummaryParams = {
   harnessVersion: string
   /** FOUNDRY_TRACE_FULL_IO as asked; stamped true only when the tenancy allows it too. */
   fullIo?: boolean
+  /** Recorded at the main turn's start: the prompt follows a main turn that did not end in an answer. */
+  userCorrectionFollowup?: boolean
 }
 
 export function buildTurnAttributes(params: TurnSummaryParams): Record<string, string | number | boolean | string[]> {
@@ -1213,6 +1321,7 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
   }
 
   const hasError = errorCount > 0 || params.reason === 'error' || params.reason === 'refusal'
+  const signals = preferenceSignals(params.spans, params.userCorrectionFollowup === true)
   const tags = [
     'claude-foundry',
     ...(params.key === 'main' ? [] : ['subagent']),
@@ -1221,6 +1330,10 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
     ...(hasPlan ? ['plan'] : []),
     ...(params.fdeBranchRid ? ['fde'] : []),
     ...(hasError ? ['error'] : []),
+    // One short tag per signal that is true; a signal that is false adds nothing.
+    ...(signals.userCorrectionFollowup ? ['pref:user_correction'] : []),
+    ...(signals.gateDenialRecovered ? ['pref:gate_recovered'] : []),
+    ...(signals.toolErrorRecovered ? ['pref:tool_recovered'] : []),
   ]
 
   const attributes: Record<string, string | number | boolean | string[]> = {
@@ -1256,6 +1369,14 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
   attributes['foundry.training_eligible'] = trainingEligible
   attributes['foundry.harness_version'] = params.harnessVersion
   attributes['foundry.full_io'] = trainingEligible && fullIoAllowed(params.fullIo === true, tenancy)
+
+  // The turn's preference signals, on every root, failing closed to false and
+  // 0: set last so nothing above can overwrite them, counted never omitted.
+  attributes['foundry.signal.user_correction_followup'] = signals.userCorrectionFollowup
+  attributes['foundry.signal.gate_denial_recovered'] = signals.gateDenialRecovered
+  attributes['foundry.signal.gate_denial_count'] = signals.gateDenialCount
+  attributes['foundry.signal.tool_error_recovered'] = signals.toolErrorRecovered
+  attributes['foundry.signal.tool_error_recovery_count'] = signals.toolErrorRecoveryCount
 
   return attributes
 }

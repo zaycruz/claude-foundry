@@ -454,6 +454,22 @@ other value counts as `client-prod`. Only `zap-sandbox` and `eval` turns are
 training-eligible. Both keys can go in `otel.env`, but an environment value
 wins over the file's.
 
+Every exported root also carries the turn's preference signals, the labels a
+training run picks up instead of inferring them from prompt text:
+`foundry.signal.user_correction_followup` (the turn follows a main turn that
+ended without an answer), `foundry.signal.gate_denial_count` and
+`foundry.signal.gate_denial_recovered` (calls the gate refused, and whether one
+ran again the same way later in the turn), `foundry.signal.tool_error_recovered`
+and `foundry.signal.tool_error_recovery_count` (tool failures whose same
+command or tool then ran clean). The three signals that are true each add one
+short tag to the trace: `pref:user_correction`, `pref:gate_recovered` and
+`pref:tool_recovered`. They are computed from the turn's own tool spans and the
+ending of the previous main turn: no prompt text and no user content is read.
+A call that only read help (`mcp__foundry__orthanc_help`, or
+`orthanc <command> --help` in Bash, whose span carries `orthanc.mode: help`) is
+not a run of that command, so it never counts as working past a failure, and a
+generation span (a step or a guard verdict) is not a tool call either.
+
 `FOUNDRY_TRACE_FULL_IO=1` (or `true`, `on`) adds the input and output of every
 non-Foundry tool call (Read, Write, Edit, Bash, other MCP tools) to its span,
 and makes the mod's own (`foundry:`) subagents record each turn's prompt and
