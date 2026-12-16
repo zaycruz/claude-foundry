@@ -148,11 +148,13 @@ import {
   randomHex,
   redactString,
   resourceAttributes,
+  scoreBodies,
   serializeFullIo,
   serializePayload,
   type SpanRecord,
   stepGenerationsRequested,
   summarizeLangfuseTraces,
+  turnScores,
   type TraceConfig,
   type TraceEnv,
   traceConfig,
@@ -681,7 +683,7 @@ let lastExport: { traceId: string; status: string; atMs: number; error?: string 
 // a main turn answers the user, only the last one counts, and a fresh session
 // starts with none. undefined until one has ended.
 let mainTurnAnswered: boolean | undefined = undefined
-let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0, scoresSent: 0, scoresFailed: 0 }
 let guardStats = emptyGuardStats()
 const turnTraces = new Map<string, TurnTrace>()
 // For subagent turns under full I/O: the last prompt each subagent's run began
@@ -1132,6 +1134,42 @@ async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promis
     sessionStats.failed += 1
     sent.status = `failed: ${redactString(error instanceof Error ? error.message : 'fetch error', redact).slice(0, 120)}`
   }
+  // The deterministic turn scores to Langfuse's scores API, whatever the trace's
+  // fate: a score posting never fails the export, its failures show in /trace.
+  void postScores($, turn.traceId, spans)
+}
+
+// The deterministic turn scores ride the trace through Langfuse's own scores
+// API too, so the training pipeline reads them without parsing span
+// attributes. Fire-and-forget and best-effort: a failed or refused score
+// posting is counted and shown in /trace, never changes the export, and the
+// bodies all carry a body `id` because self-hosted Langfuse 4.17.0 answers 201
+// and silently drops a score without one.
+async function postScores($: EngineInterface, traceId: string, spans: readonly SpanRecord[]): Promise<void> {
+  if (tracing === null) return
+  const api = langfuseApiBase(tracing.config)
+  if (api === null) return
+  try {
+    const bodies = scoreBodies(traceId, turnScores(spans))
+    const headers = { 'User-Agent': `claude-foundry/${PLUGIN_VERSION}`, ...tracing.config.headers }
+    const results = await Promise.all(
+      bodies.map(async body => {
+        try {
+          const response = await $.http.fetch(`${api}/scores`, { method: 'POST', headers, body: JSON.stringify(body) })
+          return { ok: response.ok }
+        } catch {
+          // The collector unreachable: a failed posting, never a failed export.
+          return { ok: false }
+        }
+      }),
+    )
+    for (const result of results) {
+      if (result.ok) sessionStats.scoresSent += 1
+      else sessionStats.scoresFailed += 1
+    }
+  } catch {
+    // A score posting never fails the turn export: at most it shows in /trace.
+  }
 }
 
 async function traceText($: EngineInterface): Promise<string> {
@@ -1145,6 +1183,9 @@ async function traceText($: EngineInterface): Promise<string> {
   lines.push(
     `Session telemetry: ${sessionStats.exported} exported, ${sessionStats.failed} export failed · ${sessionStats.orthancCalls} Orthanc calls (${sessionStats.orthancFailures} failed) across ${sessionStats.toolCalls} tool calls.`,
   )
+  if (sessionStats.scoresSent > 0 || sessionStats.scoresFailed > 0) {
+    lines.push(`Turn scores: ${sessionStats.scoresSent} posted${sessionStats.scoresFailed > 0 ? `, ${sessionStats.scoresFailed} failed` : ''} (Langfuse scores API).`)
+  }
   if (lastExport === null) {
     lines.push('No Foundry turn exported yet this session.')
   } else {
@@ -2435,7 +2476,7 @@ export const register: Register = on => {
     foundryAgents.clear()
     lastExport = null
     mainTurnAnswered = undefined
-    sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+    sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0, scoresSent: 0, scoresFailed: 0 }
     guardStats = emptyGuardStats()
     activeHostPattern = null
     const startScope = await currentScope($).catch(() => null)

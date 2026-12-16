@@ -1269,6 +1269,180 @@ export function preferenceSignals(spans: readonly SpanRecord[], userCorrectionFo
   }
 }
 
+// ---------- Deterministic turn-level outcome scores (RAA-634) ----------
+//
+// The turn's outcome as numbers a training run reads without a model in the
+// loop, computed from the trace's own spans. Like the preference signals they
+// read no prompt text: only what the hooks already stamp on the spans. The
+// scores are stamped on the root as `foundry.score.*` attributes and, against
+// the Langfuse API, posted as scores through /api/public/scores so they ride
+// the trace's own score pipeline.
+
+/** The five deterministic outcome scores, computed by turnScores. */
+export type TurnScores = {
+  /** Tool calls that ended in an error the gate did not refuse and no clean run retried: everything counted as a failure but the refusals. */
+  unhandledToolErrors: number
+  /** Calls the gate refused (a block record, or a denial's own error). */
+  gateDenials: number
+  /** Refused calls run again the same way, clean, later in the turn (one recovery per refusal). */
+  gateRetries: number
+  /** 1 when every mutation that applied had a dry run of its own command before it, 0 when any applied with none; omitted when no mutation --apply ran. */
+  dryRunBeforeApply?: 0 | 1
+  /** 1 when an applied mutation is followed later in the turn by a clean read-only verification of it; omitted when no mutation --apply ran. */
+  readbackVerificationPresent?: 0 | 1
+}
+
+function intentKey(span: SpanRecord): string | undefined {
+  const command = span.attributes['orthanc.command']
+  return typeof command === 'string' && command !== '' ? command : undefined
+}
+
+function groupKey(span: SpanRecord): string | undefined {
+  const group = span.attributes['orthanc.group']
+  return typeof group === 'string' && group !== '' ? group : undefined
+}
+
+/**
+ * The turn's outcome scores, from the root's tool spans in time order: the same
+ * refusal and recovery matching the preference signals use (order is what makes
+ * a clean run a retry: forward only, one per waiting call, help calls never the
+ * run, non-tool spans never in the walk), plus whether a mutation applied and
+ * was read back. The retry does not consume the clean run: an apply that
+ * recovers a refusal is still the applied mutation, a plan that recovers a
+ * failed plan is still the dry run the next apply claims, and a read that
+ * recovers a failed read can still verify. An apply is a clean span with
+ * `orthanc.apply` true, whatever mode the envelope reported (`apply`,
+ * `applied`, …). The dry-run score asks, at the moment each clean apply runs,
+ * whether a plan of its own command ran before it: 1 when every applied
+ * mutation had one, 0 when any did not. A readback is a later clean read-only
+ * run of the applied command's group (the manifest's own verification commands,
+ * e.g. `ontology object-type-get` for an `ontology object-type-upsert`); with
+ * no group known, a clean run of the applied command or tool stands in. A new
+ * apply resets the readback — the score is about the last apply. A plan, a help
+ * call, a mutation re-run and another command's read prove nothing.
+ * Deterministic: the same spans always give the same scores.
+ */
+export function turnScores(spans: readonly SpanRecord[]): TurnScores {
+  // The refused and failed calls still waiting for the clean run that retries
+  // them, in order, so the earliest of the same intent is the one recovered.
+  const pending: { intent?: string; tool: string; failure: boolean }[] = []
+  let unhandledToolErrors = 0
+  let gateDenials = 0
+  let gateRetries = 0
+  // The commands a clean plan ran and no apply has claimed yet: what the
+  // dry-run score looks for when an apply runs, by the command it planned.
+  const plannedCommands: (string | undefined)[] = []
+  let appliedMutations = 0
+  let appliedWithoutPlan = 0
+  // The last applied mutation, waiting for the read-only run that verifies it.
+  let pendingApply: { command?: string; group?: string; tool: string } | null = null
+  let readbackVerificationPresent: 0 | 1 | undefined
+  for (const span of spans) {
+    // Only tool spans are a turn's outcome: the root (which carries no type of
+    // its own) and the generation spans (type 'generation') run no command and
+    // must never read as the clean run that recovers a failure.
+    if (span.attributes['langfuse.observation.type'] !== 'tool') continue
+    const tool = span.attributes['claude.tool_name']
+    const toolName = typeof tool === 'string' ? tool : 'unknown'
+    const intent = intentKey(span)
+    const group = groupKey(span)
+    const clean = span.error === undefined && !isGateDenial(span)
+    if (clean && isHelpSpan(span)) continue
+    // A refused or failed call is counted, whatever it set out to be: a refused
+    // apply changed nothing, so it is a denial and never the applied mutation.
+    // A failure stays unhandled until a clean run retries it; a refusal is
+    // always a denial, whatever a later clean run makes of it.
+    if (!clean) {
+      if (isGateDenial(span)) {
+        gateDenials += 1
+        pending.push({ ...(intent === undefined ? {} : { intent }), tool: toolName, failure: false })
+      } else {
+        unhandledToolErrors += 1
+        pending.push({ ...(intent === undefined ? {} : { intent }), tool: toolName, failure: true })
+      }
+      continue
+    }
+    // A clean run retries the earliest waiting refusal or failure it matches —
+    // the same command through any tool when one is named, the same tool when
+    // none is: one run counts against at most one waiting call, and a retried
+    // failure is no longer unhandled. A retried refusal is a gate retry; a
+    // retried failure is not a gate event. The retry does not consume the run:
+    // an apply that recovers a refusal is still the applied mutation, a plan
+    // that recovers a failed plan is still the dry run the next apply claims,
+    // and a read that recovers a failed read can still verify the change.
+    const matches = (candidate: { intent?: string; tool: string }) =>
+      candidate.intent !== undefined ? candidate.intent === intent : intent === undefined && candidate.tool === toolName
+    const pendingIndex = pending.findIndex(matches)
+    if (pendingIndex >= 0) {
+      const [retried] = pending.splice(pendingIndex, 1)
+      if (retried!.failure) unhandledToolErrors -= 1
+      else gateRetries += 1
+    }
+    // A mutation apply: any clean span that set out to apply, whatever mode the
+    // envelope reported (`apply` on a planned-to-apply call, `applied` on the
+    // real Orthanc response). The dry run it had, if any, is a plan of its own
+    // command that ran before it; it waits for the read-only run that verifies
+    // the change it made. A new apply invalidates any earlier readback: the
+    // score is about the last apply of the turn.
+    if (span.attributes['orthanc.apply'] === true) {
+      appliedMutations += 1
+      const planIndex = plannedCommands.findIndex(command => command === intent)
+      if (planIndex >= 0) plannedCommands.splice(planIndex, 1)
+      else appliedWithoutPlan += 1
+      readbackVerificationPresent = 0
+      pendingApply = { ...(intent === undefined ? {} : { command: intent }), ...(group === undefined ? {} : { group }), tool: toolName }
+      continue
+    }
+    // A planned mutation (a dry run, a plan): a dry run the next apply of the
+    // same command claims. A plan after the last apply claims nothing.
+    if (span.attributes['orthanc.apply'] === false && span.attributes['orthanc.mode'] === 'plan') {
+      plannedCommands.push(intent)
+      continue
+    }
+    // The readback: a later clean read-only run of what the apply ran verifies
+    // the change. With the group known, the manifest's verification commands of
+    // the same group verify it; with no group, a clean run of the applied
+    // command or, when none is named, of the applied tool stands in. A mutation
+    // re-run (by kind or by mode), a plan and another command's read prove
+    // nothing.
+    const mode = span.attributes['orthanc.mode']
+    if (pendingApply !== null && span.attributes['orthanc.kind'] !== 'mutation' && mode !== 'apply' && mode !== 'applied') {
+      const verifies =
+        pendingApply.group !== undefined
+          ? group === pendingApply.group
+          : pendingApply.command !== undefined
+            ? intent === pendingApply.command
+            : intent === undefined && toolName === pendingApply.tool
+      if (verifies) {
+        readbackVerificationPresent = 1
+        pendingApply = null
+      }
+    }
+  }
+  const scores: TurnScores = { unhandledToolErrors, gateDenials, gateRetries }
+  // The two apply scores ride a turn that applied a mutation, and only then:
+  // the dry run came before every apply when none applied without a plan, and
+  // the readback is there when the last apply was verified and absent when it
+  // was never read back. A plan with no apply, and a refused apply, say nothing.
+  if (appliedMutations > 0) {
+    scores.dryRunBeforeApply = appliedWithoutPlan === 0 ? 1 : 0
+    scores.readbackVerificationPresent = readbackVerificationPresent ?? 0
+  }
+  return scores
+}
+
+/** The score bodies for one turn, for POST /api/public/scores. Every body carries a fresh `id`: self-hosted Langfuse 4.17.0 answers 201 and silently drops a score whose body has none. */
+export function scoreBodies(traceId: string, scores: TurnScores): { id: string; traceId: string; name: string; value: number; dataType: 'NUMERIC' | 'BOOLEAN'; source: 'API' }[] {
+  const bodies: { id: string; traceId: string; name: string; value: number; dataType: 'NUMERIC' | 'BOOLEAN'; source: 'API' }[] = []
+  const add = (name: string, value: number, dataType: 'NUMERIC' | 'BOOLEAN') => bodies.push({ id: randomHex(32), traceId, name, value, dataType, source: 'API' })
+  add('foundry.turn.outcome.unhandled_tool_errors', scores.unhandledToolErrors, 'NUMERIC')
+  add('foundry.turn.outcome.gate_denials', scores.gateDenials, 'NUMERIC')
+  add('foundry.turn.outcome.gate_retries', scores.gateRetries, 'NUMERIC')
+  if (scores.dryRunBeforeApply !== undefined) add('foundry.turn.outcome.dry_run_before_apply', scores.dryRunBeforeApply, 'BOOLEAN')
+  if (scores.readbackVerificationPresent !== undefined) add('foundry.turn.outcome.readback_verification_present', scores.readbackVerificationPresent, 'BOOLEAN')
+  return bodies
+}
+
 export type TurnSummaryParams = {
   key: string
   turnId?: string
@@ -1322,6 +1496,7 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
 
   const hasError = errorCount > 0 || params.reason === 'error' || params.reason === 'refusal'
   const signals = preferenceSignals(params.spans, params.userCorrectionFollowup === true)
+  const scores = turnScores(params.spans)
   const tags = [
     'claude-foundry',
     ...(params.key === 'main' ? [] : ['subagent']),
@@ -1377,6 +1552,14 @@ export function buildTurnAttributes(params: TurnSummaryParams): Record<string, s
   attributes['foundry.signal.gate_denial_count'] = signals.gateDenialCount
   attributes['foundry.signal.tool_error_recovered'] = signals.toolErrorRecovered
   attributes['foundry.signal.tool_error_recovery_count'] = signals.toolErrorRecoveryCount
+
+  // The turn's deterministic outcome scores, on every root: the counts always
+  // present, the two apply scores only when a mutation applied or planned.
+  attributes['foundry.score.unhandled_tool_errors'] = scores.unhandledToolErrors
+  attributes['foundry.score.gate_denials'] = scores.gateDenials
+  attributes['foundry.score.gate_retries'] = scores.gateRetries
+  if (scores.dryRunBeforeApply !== undefined) attributes['foundry.score.dry_run_before_apply'] = scores.dryRunBeforeApply
+  if (scores.readbackVerificationPresent !== undefined) attributes['foundry.score.readback_verification_present'] = scores.readbackVerificationPresent
 
   return attributes
 }
