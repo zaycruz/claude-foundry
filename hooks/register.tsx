@@ -131,22 +131,35 @@ import {
   wouldWriteOnStack,
 } from './policy'
 import {
+  buildGenerationSpans,
   buildToolSpan,
   buildTurnAttributes,
+  classifyTrace,
+  completeLines,
   domainPatterns,
+  fullIoAllowed,
+  fullIoRequested,
+  fullToolIo,
   hostPattern,
   langfuseApiBase,
   otlpBody,
   parseEnvFile,
+  parseTranscriptSteps,
   randomHex,
   redactString,
   resourceAttributes,
+  scoreBodies,
+  serializeFullIo,
   serializePayload,
   type SpanRecord,
+  stepGenerationsRequested,
   summarizeLangfuseTraces,
+  turnScores,
   type TraceConfig,
   type TraceEnv,
   traceConfig,
+  TRANSCRIPT_MAX_READ_BYTES,
+  transcriptPath,
 } from './telemetry'
 
 const SCOPE = { plugin: 'foundry', key: 'scope' } as const
@@ -460,6 +473,8 @@ async function stackMark($: EngineInterface): Promise<StackMark> {
 
 async function activateProfile($: EngineInterface, profile: Profile): Promise<FoundryScope> {
   const next = normalizeScope((await storedScopes($))[profile.name], profile.name, profile.host)
+  // A remembered subagent prompt belongs to the profile it was given under: none crosses a switch.
+  subagentPrompts.clear()
   await $.env.set('FOUNDRY_PROFILE', profile.name)
   await $.store.set('defaultProfile', profile.name)
   await $.state.set(BRANCH, null)
@@ -618,7 +633,9 @@ async function xdgConfigHome($: EngineInterface): Promise<string> {
 // file (~/.claude/foundry/otel.env, which Claude cannot write) sourced in a
 // subprocess; keys and headers stay in the mod's memory and are never shown.
 // Tracing never changes a gate outcome and never blocks a turn.
-type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string }
+// fullIo is FOUNDRY_TRACE_FULL_IO as asked; each turn's export checks it again against that turn's tenancy (fullIoAllowed).
+// stepGenerations is FOUNDRY_TRACE_FULL_IO or FOUNDRY_TRACE_STEP_GENERATIONS as asked, gated the same way per turn.
+type Tracing = { config: TraceConfig; resource: Record<string, string>; redact: RegExp[]; everyTurn: boolean; source: string; tenancyEnv: TraceEnv; fullIo: boolean; stepGenerations: boolean }
 type TurnTrace = {
   traceId: string
   rootSpanId: string
@@ -628,7 +645,21 @@ type TurnTrace = {
   spans: SpanRecord[]
   touched: boolean
   dropped: number
+  // Full I/O of non-Foundry calls, by span id: redacted and bounded, kept off
+  // the spans and joined to them at export only when the turn passes the gate.
+  fullIo: Map<string, { input?: string; output?: string }>
+  // Whether the gate held when the turn started; a turn begun on a client profile gets no full I/O.
+  fullIoAtStart?: boolean
+  // The main turn's own range of the session transcript, when the step-generation
+  // gate held at its start: from its size then, to the size when the next main
+  // turn started (open while none has). Its export reads that range and no other.
+  transcript?: TranscriptRange
+  // Whether this main turn's prompt follows a main turn that ended without an
+  // answer (the user's correction): read once, at the turn's start, so neither
+  // a later turn's ending nor a subagent's can relabel it.
+  correctionFollowup?: boolean
 }
+type TranscriptRange = { path: string; from: number; to?: number }
 type GateNote = {
   outcome?: string
   reason?: string
@@ -648,9 +679,22 @@ let activeHostPattern: RegExp | null = null
 let literalNote = ''
 let tracingNote = 'off: no OTLP endpoint or Langfuse keys configured'
 let lastExport: { traceId: string; status: string; atMs: number; error?: string } | null = null
-let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+// The last main turn's ending, read by the next main turn when it starts: only
+// a main turn answers the user, only the last one counts, and a fresh session
+// starts with none. undefined until one has ended.
+let mainTurnAnswered: boolean | undefined = undefined
+let sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0, scoresSent: 0, scoresFailed: 0 }
 let guardStats = emptyGuardStats()
 const turnTraces = new Map<string, TurnTrace>()
+// For subagent turns under full I/O: the last prompt each subagent's run began
+// with (a continued turn starts with ""), with the profile it was given under,
+// kept only when the gate held then; and which subagents are the mod's own.
+const subagentPrompts = new Map<string, { text: string; profile: string }>()
+const foundryAgents = new Set<string>()
+// The session's transcript offset tracking: the range of the latest main turn,
+// still open, closed by the next main turn's start before that turn writes a line.
+let openTranscript: TranscriptRange | null = null
+const MAX_REMEMBERED_AGENTS = 200
 const ENV_FILE_TIMEOUT_MS = 10_000
 const MAX_SPANS = 200
 const STALE_TURN_MS = 3_600_000
@@ -700,6 +744,10 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     OTEL_SERVICE_NAME: read(await $.env.get('OTEL_SERVICE_NAME')),
     OTEL_RESOURCE_ATTRIBUTES: read(await $.env.get('OTEL_RESOURCE_ATTRIBUTES')),
     FOUNDRY_OTEL_REDACT_DOMAINS: read(await $.env.get('FOUNDRY_OTEL_REDACT_DOMAINS')),
+    FOUNDRY_TRACE_ENV: read(await $.env.get('FOUNDRY_TRACE_ENV')),
+    FOUNDRY_TRACE_SANDBOX_PROFILES: read(await $.env.get('FOUNDRY_TRACE_SANDBOX_PROFILES')),
+    FOUNDRY_TRACE_FULL_IO: read(await $.env.get('FOUNDRY_TRACE_FULL_IO')),
+    FOUNDRY_TRACE_STEP_GENERATIONS: read(await $.env.get('FOUNDRY_TRACE_STEP_GENERATIONS')),
   }
   for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key]
   let source = 'environment'
@@ -714,7 +762,18 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     const path = `${home}/.claude/foundry/otel.env`
     const fromFile = await traceEnvFromFile($, path).catch(() => null)
     if (fromFile === null) return
+    // The tenancy and full-I/O keys keep the environment's value over the file's: the file must not relabel a client run, nor turn on full I/O the environment turned off.
+    const declared = {
+      FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV,
+      FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES,
+      FOUNDRY_TRACE_FULL_IO: env.FOUNDRY_TRACE_FULL_IO,
+      FOUNDRY_TRACE_STEP_GENERATIONS: env.FOUNDRY_TRACE_STEP_GENERATIONS,
+    }
+    // An operator's tool I/O opt-out in the environment holds too: the file cannot turn tool I/O back on.
+    const toolIoOff = { FOUNDRY_OTEL_TOOL_IO: env.FOUNDRY_OTEL_TOOL_IO, PALANTIR_AGENT_OTEL_TOOL_IO: env.PALANTIR_AGENT_OTEL_TOOL_IO }
     Object.assign(env, fromFile)
+    for (const [key, value] of Object.entries(declared)) if (value !== undefined) env[key] = value
+    for (const [key, value] of Object.entries(toolIoOff)) if (value?.toLowerCase() === 'off') env[key] = value
     source = '~/.claude/foundry/otel.env'
   }
   const config = traceConfig(env)
@@ -728,19 +787,25 @@ async function loadTracing($: EngineInterface, profile: string | null): Promise<
     redact: domainPatterns(env.FOUNDRY_OTEL_REDACT_DOMAINS),
     everyTurn: (env.FOUNDRY_OTEL ?? '').toLowerCase() === 'all',
     source,
+    tenancyEnv: { FOUNDRY_TRACE_ENV: env.FOUNDRY_TRACE_ENV, FOUNDRY_TRACE_SANDBOX_PROFILES: env.FOUNDRY_TRACE_SANDBOX_PROFILES },
+    // FOUNDRY_OTEL_TOOL_IO=off is the operator's opt-out of tool I/O: it wins over full I/O.
+    fullIo: config.toolIo && fullIoRequested(env),
+    // Generations carry the model's whole I/O: the tool I/O opt-out wins over them too.
+    stepGenerations: config.toolIo && stepGenerationsRequested(env),
   }
   $.ui.log(`foundry: tracing to ${config.host}`, { to: 'debug' })
-  tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
+  const fullIoNote = tracing.fullIo ? ', full I/O and model steps on sandbox and eval turns' : tracing.stepGenerations ? ', model steps on sandbox and eval turns' : ''
+  tracingNote = `on: ${config.host} (from ${source}${config.toolIo ? '' : ', tool input and output off'}${fullIoNote}${tracing.everyTurn ? ', every turn' : ', Foundry turns'})`
 }
 
 function startTurn(key: string, prompt: string, nowMs: number, turnId?: string): TurnTrace {
   for (const [stale, turn] of turnTraces) if (stale !== 'main' && nowMs - turn.startMs > STALE_TURN_MS) turnTraces.delete(stale)
-  const turn: TurnTrace = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(turnId ? { turnId } : {}), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0 }
+  const turn: TurnTrace = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(turnId ? { turnId } : {}), startMs: nowMs, prompt, spans: [], touched: false, dropped: 0, fullIo: new Map() }
   turnTraces.set(key, turn)
   return turn
 }
 
-function recordTool(key: string, tool: string, toolUseId: string | undefined, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number): void {
+function recordTool(key: string, tool: string, toolUseId: string | undefined, input: unknown, ran: unknown, note: GateNote, startMs: number, endMs: number, fullIoNow = false): void {
   if (tracing === null) return
   const turn = turnTraces.get(key) ?? startTurn(key, '', startMs)
   turn.touched ||= note.foundry
@@ -776,6 +841,11 @@ function recordTool(key: string, tool: string, toolUseId: string | undefined, in
   if (span.attributes['orthanc.command']) {
     sessionStats.orthancCalls += 1
     if (span.error) sessionStats.orthancFailures += 1
+  }
+  // Captured only when the gate holds at the call, and joined at export only if it holds then too.
+  if (tracing.fullIo && fullIoNow) {
+    const io = fullToolIo({ foundry: note.foundry, input, ran, redact })
+    if (io) turn.fullIo.set(span.spanId, io)
   }
   turn.spans.push(span)
 }
@@ -820,18 +890,153 @@ function recordGuardCall(key: string, call: GuardCall): void {
   })
 }
 
-async function exportTurn($: EngineInterface, key: string, answer: string, usage: unknown, reason: string, endMs: number): Promise<void> {
-  const turn = turnTraces.get(key)
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+  while (map.size > MAX_REMEMBERED_AGENTS) map.delete(map.keys().next().value!)
+}
+
+// The full-I/O gate against the profile active now (false when FOUNDRY_TRACE_FULL_IO is off), and that profile.
+async function fullIoGate($: EngineInterface): Promise<{ allowed: boolean; profile: string }> {
+  if (tracing === null || !tracing.fullIo) return { allowed: false, profile: 'unset' }
+  const env = tracing.tenancyEnv
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  const tenancy = classifyTrace(env, profile)
+  return { allowed: fullIoAllowed(true, tenancy), profile: tenancy.profile }
+}
+
+// A subagent's prompt, kept for its turns that start with "" or unheard; only
+// while the gate holds, so a prompt given on a client profile is never kept.
+function rememberPrompt(key: string, text: string, gate: { allowed: boolean; profile: string }): void {
+  if (key === 'main') return
+  if (!gate.allowed) subagentPrompts.delete(key)
+  else if (text !== '') remember(subagentPrompts, key, { text, profile: gate.profile })
+}
+
+async function noteTurnStart($: EngineInterface, key: string, text: string, nowMs: number, turnId?: string): Promise<void> {
+  const turn = startTurn(key, text, nowMs, turnId)
+  if (tracing === null) return
+  // The correction signal for this prompt, decided here and kept on the turn:
+  // the last main turn ended without an answer, so this one follows the user's
+  // steer. A subagent's turn is not the user's prompt: it never carries it.
+  if (key === 'main') turn.correctionFollowup = mainTurnAnswered === false
+  if (key === 'main' && tracing.stepGenerations) await noteTranscriptStart($, turn).catch(() => undefined)
+  if (!tracing.fullIo) return
+  const gate = await fullIoGate($)
+  turn.fullIoAtStart = gate.allowed
+  rememberPrompt(key, text, gate)
+}
+
+// The session transcript, as Claude Code names it, from HOME, the session's directory and id; null where it cannot be named.
+async function sessionTranscript($: EngineInterface): Promise<string | null> {
+  const [home, cwd, sessionId] = await Promise.all([homeDir($), $.session.cwd().catch(() => ''), $.session.id().catch(() => '')])
+  return transcriptPath(home, cwd, sessionId)
+}
+
+// Each main turn's generations are the transcript's lines from where it started
+// to where the next main turn started: both offsets are taken at the turn starts
+// and kept on the turns, so an export that runs late reads its own turn's lines,
+// never a later turn's (a client one above all), and never an earlier one's.
+// A transcript that cannot be measured gets no steps: only one known not to
+// exist yet starts at 0. The turn's prompt line may land before its start: the
+// turn's own prompt stands in for it.
+async function noteTranscriptStart($: EngineInterface, turn: TurnTrace): Promise<void> {
+  if (tracing === null || !tracing.stepGenerations) return
+  // The previous main turn ends here, whatever this one's fate.
+  const previous = openTranscript
+  openTranscript = null
+  const path = await sessionTranscript($)
+  const size = path === null ? null : await transcriptSize($, path)
+  if (previous !== null) previous.to = path === previous.path && size !== null ? size : previous.from
+  if (path === null || size === null) return
+  const range: TranscriptRange = { path, from: size }
+  openTranscript = range
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  if (fullIoAllowed(true, classifyTrace(tracing.tenancyEnv, profile))) turn.transcript = range
+}
+
+// The transcript's size now: 0 while it does not exist, null where that cannot be told.
+async function transcriptSize($: EngineInterface, path: string): Promise<number | null> {
+  const stat = await $.fs.stat(path).catch(() => null)
+  if (stat !== null) return stat.kind === 'file' ? stat.size : null
+  const exists = await $.fs.exists(path).catch(() => null)
+  return exists === false ? 0 : null
+}
+
+// The model calls in the turn's range (to its end, or the file's end while it is
+// open), up to the last complete line; null where there are none to send: no
+// transcript, unreadable, shrunk, too large, or a line that is not JSON.
+type TranscriptSteps = ReturnType<typeof parseTranscriptSteps>['steps']
+async function readTranscript($: EngineInterface, range: TranscriptRange): Promise<TranscriptSteps | null> {
+  const stat = await $.fs.stat(range.path).catch(() => null)
+  if (stat === null || stat.kind !== 'file') return null
+  // Read the bound once: a next turn's start may close the range meanwhile.
+  const to = range.to ?? stat.size
+  if (stat.size < to || to < range.from || to - range.from > TRANSCRIPT_MAX_READ_BYTES) return null
+  if (to === range.from) return []
+  const text = await $.fs.read(range.path, { offset: range.from, length: to - range.from }).catch(() => null)
+  if (typeof text !== 'string') return null
+  const parsed = parseTranscriptSteps(completeLines(text).text)
+  return parsed.malformed ? null : parsed.steps
+}
+
+// A turn that answered ends on a step the model ended: if the transcript reads
+// but that line is not in it yet, read once more after a moment (within the
+// turn's range still); if that read fails, the turn falls back.
+const TRANSCRIPT_SETTLE_MS = 300
+const unsettled = (steps: TranscriptSteps | null) => steps !== null && steps.at(-1)?.stopReason !== 'end_turn'
+
+async function transcriptSteps($: EngineInterface, range: TranscriptRange, answered: boolean): Promise<TranscriptSteps | null> {
+  let steps = await readTranscript($, range)
+  if (answered && unsettled(steps)) {
+    await $.clock.sleep(TRANSCRIPT_SETTLE_MS).catch(() => undefined)
+    steps = await readTranscript($, range)
+  }
+  return steps === null || steps.length === 0 ? null : steps
+}
+
+type TurnEnd = { answer: string; usage: unknown; reason: string; endMs: number; turnId?: string; durationMs?: number }
+
+async function exportTurn($: EngineInterface, key: string, end: TurnEnd): Promise<void> {
+  const { answer, usage, reason, endMs } = end
+  // What the next main turn's correction flag reads, recorded before any await:
+  // a turn that ended without an answer sent the user back in to steer. A
+  // subagent's ending is not the user's turn, so it leaves the next one alone.
+  if (key === 'main') mainTurnAnswered = reason === 'answer'
+  let turn = turnTraces.get(key)
   turnTraces.delete(key)
+  // A subagent turn whose start no hook heard (held past its bound, or a fork)
+  // ends alone; under full I/O it is still a turn, its prompt the remembered one.
+  const late = turn === undefined && tracing !== null && tracing.fullIo && key !== 'main' && foundryAgents.has(key)
+  if (late) {
+    turn = { traceId: randomHex(32), rootSpanId: randomHex(16), ...(end.turnId ? { turnId: end.turnId } : {}), startMs: endMs - Math.max(0, end.durationMs ?? 0), prompt: '', spans: [], touched: false, dropped: 0, fullIo: new Map() }
+  }
   // In FDE mode every turn is part of the engagement, so every turn is exported.
   const fde = await fdeState($).catch(() => null)
-  if (tracing === null || turn === undefined || !(turn.touched || tracing.everyTurn || fde !== null)) return
+  if (tracing === null || turn === undefined) return
+  const exported = turn.touched || tracing.everyTurn || fde !== null
+  // Under full I/O the mod's own subagents' turns are exported even when they ran no Foundry call.
+  if (!exported && !(tracing.fullIo && key !== 'main' && foundryAgents.has(key))) return
+  // Classified per turn against the profile active now: a mid-session switch to a client profile is client data from then on.
+  const profile = await currentScope($)
+    .then(scope => profileArg(scope) ?? null)
+    .catch(() => null)
+  const tenancy = classifyTrace(tracing.tenancyEnv, profile)
+  // The full-I/O gate, per turn and fail-closed: asked for AND training-eligible.
+  const fullIo = fullIoAllowed(tracing.fullIo, tenancy) && turn.fullIoAtStart !== false
+  const foundrySubagent = fullIo && key !== 'main' && foundryAgents.has(key)
+  // A late turn exists for full I/O alone: on a turn the gate refuses, it is dropped as before.
+  if ((late && !fullIo) || (!exported && !foundrySubagent)) return
   const sessionId = await $.session.id().catch(() => 'unknown')
   const mode = await approvalMode($).catch(() => undefined)
   const redact = activeRedactPatterns()
   const rootAttributes = buildTurnAttributes({
     key,
-    turnId: turn.turnId,
+    turnId: turn.turnId ?? end.turnId,
     sessionId,
     reason,
     spans: turn.spans,
@@ -841,6 +1046,11 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     fdeBranchRid: fde?.branchRid,
     fdeGoal: fde?.goal,
     redact,
+    tenancy,
+    harnessVersion: PLUGIN_VERSION,
+    fullIo,
+    // The flag this turn read at its own start: never recomputed at export.
+    userCorrectionFollowup: turn.correctionFollowup === true,
   })
   const root: SpanRecord = {
     spanId: turn.rootSpanId,
@@ -850,13 +1060,42 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     attributes: rootAttributes,
     ...(reason === 'error' || reason === 'refusal' ? { error: reason } : {}),
   }
-  const prompt = serializePayload(turn.prompt || undefined, redact)
-  const output = serializePayload(answer || undefined, redact)
+  // A subagent's I/O under full I/O: its prompt (the run's, for a continued
+  // turn) and its answer, redacted and bounded like a tool's. Otherwise as ever.
+  const subagentIo = fullIo && key !== 'main'
+  // The remembered prompt only under the profile it was given under.
+  const remembered = subagentIo ? subagentPrompts.get(key) : undefined
+  const promptText = turn.prompt || (remembered !== undefined && remembered.profile === tenancy.profile ? remembered.text : '')
+  const serialize = subagentIo ? serializeFullIo : serializePayload
+  const prompt = serialize(promptText || undefined, redact)
+  const output = serialize(answer || undefined, redact)
   if (prompt) root.attributes['langfuse.observation.input'] = prompt
   if (output) root.attributes['langfuse.observation.output'] = output
+  // Non-Foundry calls' I/O joins its spans only past the gate; a client turn's is dropped here unsent.
+  if (fullIo) {
+    for (const span of turn.spans) {
+      const io = turn.fullIo.get(span.spanId)
+      if (io?.input) span.attributes['langfuse.observation.input'] = io.input
+      if (io?.output) span.attributes['langfuse.observation.output'] = io.output
+    }
+  }
+  turn.fullIo.clear()
   const spans = [root, ...turn.spans]
+  // Langfuse reads the environment per observation; children carry the root's so none lands in 'default'.
+  for (const span of turn.spans) span.attributes['langfuse.environment'] = tenancy.environment
+  // Per-step generations, under the same gate as full I/O and only for a main
+  // turn that began past it; any trouble with the transcript falls back to the
+  // usage-only span below.
+  const stepsAllowed = tracing.stepGenerations && key === 'main' && turn.transcript !== undefined && fullIoAllowed(true, tenancy)
+  const steps = stepsAllowed ? await transcriptSteps($, turn.transcript!, reason === 'answer').catch(() => null) : null
+  const generations = steps && steps.length > 0 ? buildGenerationSpans({ steps, parentSpanId: turn.rootSpanId, environment: tenancy.environment, turnStartMs: turn.startMs, turnEndMs: endMs, redact, prompt: turn.prompt }) : null
+  if (generations !== null) {
+    spans.push(...generations.spans)
+    root.attributes['foundry.generation.count'] = generations.spans.length
+    if (generations.dropped > 0) root.attributes['foundry.generations.dropped'] = generations.dropped
+  }
   const counted = usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; model?: string } | undefined
-  if (counted?.model) {
+  if (generations === null && counted?.model) {
     spans.push({
       spanId: randomHex(16),
       parentSpanId: turn.rootSpanId,
@@ -865,6 +1104,7 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
       endMs,
       attributes: {
         'langfuse.observation.type': 'generation',
+        'langfuse.environment': tenancy.environment,
         'gen_ai.request.model': counted.model,
         'langfuse.observation.model.name': counted.model,
         'langfuse.observation.usage_details': JSON.stringify({
@@ -894,6 +1134,42 @@ async function exportTurn($: EngineInterface, key: string, answer: string, usage
     sessionStats.failed += 1
     sent.status = `failed: ${redactString(error instanceof Error ? error.message : 'fetch error', redact).slice(0, 120)}`
   }
+  // The deterministic turn scores to Langfuse's scores API, whatever the trace's
+  // fate: a score posting never fails the export, its failures show in /trace.
+  void postScores($, turn.traceId, spans)
+}
+
+// The deterministic turn scores ride the trace through Langfuse's own scores
+// API too, so the training pipeline reads them without parsing span
+// attributes. Fire-and-forget and best-effort: a failed or refused score
+// posting is counted and shown in /trace, never changes the export, and the
+// bodies all carry a body `id` because self-hosted Langfuse 4.17.0 answers 201
+// and silently drops a score without one.
+async function postScores($: EngineInterface, traceId: string, spans: readonly SpanRecord[]): Promise<void> {
+  if (tracing === null) return
+  const api = langfuseApiBase(tracing.config)
+  if (api === null) return
+  try {
+    const bodies = scoreBodies(traceId, turnScores(spans))
+    const headers = { 'User-Agent': `claude-foundry/${PLUGIN_VERSION}`, ...tracing.config.headers }
+    const results = await Promise.all(
+      bodies.map(async body => {
+        try {
+          const response = await $.http.fetch(`${api}/scores`, { method: 'POST', headers, body: JSON.stringify(body) })
+          return { ok: response.ok }
+        } catch {
+          // The collector unreachable: a failed posting, never a failed export.
+          return { ok: false }
+        }
+      }),
+    )
+    for (const result of results) {
+      if (result.ok) sessionStats.scoresSent += 1
+      else sessionStats.scoresFailed += 1
+    }
+  } catch {
+    // A score posting never fails the turn export: at most it shows in /trace.
+  }
 }
 
 async function traceText($: EngineInterface): Promise<string> {
@@ -907,6 +1183,9 @@ async function traceText($: EngineInterface): Promise<string> {
   lines.push(
     `Session telemetry: ${sessionStats.exported} exported, ${sessionStats.failed} export failed · ${sessionStats.orthancCalls} Orthanc calls (${sessionStats.orthancFailures} failed) across ${sessionStats.toolCalls} tool calls.`,
   )
+  if (sessionStats.scoresSent > 0 || sessionStats.scoresFailed > 0) {
+    lines.push(`Turn scores: ${sessionStats.scoresSent} posted${sessionStats.scoresFailed > 0 ? `, ${sessionStats.scoresFailed} failed` : ''} (Langfuse scores API).`)
+  }
   if (lastExport === null) {
     lines.push('No Foundry turn exported yet this session.')
   } else {
@@ -2193,8 +2472,11 @@ export const register: Register = on => {
     if (refusedCommands.length > 0) $.ui.log(`foundry: commands refused: ${refusedCommands.join(', ')}`, { to: 'debug' })
     await startupScope($).catch(error => $.ui.log(`foundry: no stack selected (${String(error)})`, { to: 'debug' }))
     turnTraces.clear()
+    subagentPrompts.clear()
+    foundryAgents.clear()
     lastExport = null
-    sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0 }
+    mainTurnAnswered = undefined
+    sessionStats = { exported: 0, failed: 0, toolCalls: 0, orthancCalls: 0, orthancFailures: 0, scoresSent: 0, scoresFailed: 0 }
     guardStats = emptyGuardStats()
     activeHostPattern = null
     const startScope = await currentScope($).catch(() => null)
@@ -2227,10 +2509,29 @@ export const register: Register = on => {
   on('classic.SubagentStart', async ($, e, next) => {
     const started = await next(e)
     if (!e.agent_type.startsWith('foundry:')) return started
+    foundryAgents.add(e.agent_id)
+    while (foundryAgents.size > MAX_REMEMBERED_AGENTS) foundryAgents.delete(foundryAgents.values().next().value!)
     const text = contextText(await currentScope($), await approvalMode($))
     const fde = await fdeState($)
     return { ...started, additionalContext: [...(started.additionalContext ?? []), text, ...(fde ? [fdeContext(fde)] : [])] }
   }).catch(($, e, next) => next(e))
+
+  // The task a foundry: subagent is spawned with: under full I/O, its first
+  // turn's prompt even when that turn's start reaches no hook. Observe only.
+  on('agent.spawn', async ($, e, next) => {
+    const spawned = await next(e)
+    try {
+      if (tracing !== null && tracing.fullIo && typeof spawned.agentId === 'string' && e.subagentType.startsWith('foundry:')) {
+        const agentId = spawned.agentId
+        foundryAgents.add(agentId)
+        while (foundryAgents.size > MAX_REMEMBERED_AGENTS) foundryAgents.delete(foundryAgents.values().next().value!)
+        rememberPrompt(agentId, e.prompt, await fullIoGate($))
+      }
+    } catch {
+      // Tracing never changes a spawn.
+    }
+    return spawned
+  })
 
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
@@ -2249,6 +2550,9 @@ export const register: Register = on => {
     const note: GateNote = { foundry: false }
     const startMs = Date.now()
     const ran = await guardedCall($, e, next, note)
+    const fullIoNow = await fullIoGate($)
+      .then(gate => gate.allowed)
+      .catch(() => false)
     try {
       const { tool: _tool, tool_use_id: toolUseId, agentId, requestMeta: _meta, consent: _consent, ...input } = e as unknown as Record<string, unknown>
       recordTool(
@@ -2260,6 +2564,7 @@ export const register: Register = on => {
         note,
         startMs,
         Date.now(),
+        fullIoNow,
       )
     } catch {
       // Tracing never changes what the call did.
@@ -2268,13 +2573,16 @@ export const register: Register = on => {
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'foundry: the Foundry guard failed; the call was not run.' }))
 
   on('turn.start', async ($, e, next) => {
-    if (tracing !== null) startTurn(e.agentId ?? 'main', e.text, Date.now(), e.turnId)
+    if (tracing !== null) await noteTurnStart($, e.agentId ?? 'main', e.text, Date.now(), e.turnId).catch(() => undefined)
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
     const completed = await next(e)
-    if (tracing !== null) void exportTurn($, e.agentId ?? 'main', e.answer, completed.usage ?? e.usage, e.reason, Date.now()).catch(() => undefined)
+    if (tracing !== null) {
+      const end = { answer: e.answer, usage: completed.usage ?? e.usage, reason: e.reason, endMs: Date.now(), turnId: e.turnId, durationMs: e.durationMs }
+      void exportTurn($, e.agentId ?? 'main', end).catch(() => undefined)
+    }
     return completed
   })
 

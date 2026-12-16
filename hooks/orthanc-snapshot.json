@@ -88,6 +88,33 @@
         ]
       },
       "operator_approval_scope": "always",
+      "path": "admin marking member add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "admin marking member list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "operator_approval": {
+        "when_all_flags": [
+          "--apply"
+        ]
+      },
+      "operator_approval_scope": "always",
+      "path": "admin marking member remove"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "operator_approval": {
+        "when_all_flags": [
+          "--apply"
+        ]
+      },
+      "operator_approval_scope": "always",
       "path": "admin marking replace"
     },
     {
@@ -162,12 +189,67 @@
     {
       "auth": "bearer-token",
       "kind": "read-only",
+      "path": "aip-agents list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions cancel"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions content"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions continue"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions create"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions delete"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
       "path": "aip-agents sessions get"
     },
     {
       "auth": "bearer-token",
       "kind": "read-only",
       "path": "aip-agents sessions list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions list-all"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions rag-context"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents sessions trace"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "aip-agents sessions update-title"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "aip-agents versions get"
     },
     {
       "auth": "bearer-token",
@@ -450,12 +532,37 @@
       "path": "capabilities"
     },
     {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "checkpoints get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "checkpoints get-batch"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "checkpoints search"
+    },
+    {
       "kind": "local",
       "path": "completion install"
     },
     {
       "kind": "local",
       "path": "completion show"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute auth get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute auth set"
     },
     {
       "auth": "bearer-token",
@@ -481,6 +588,26 @@
       "auth": "bearer-token",
       "kind": "mutation",
       "path": "compute execute"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute functions delete"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute functions import"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "compute functions list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "compute functions refresh"
     },
     {
       "auth": "bearer-token",
@@ -1043,6 +1170,16 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console app create"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console app update"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "read-only",
       "path": "dev-console connect"
     },
@@ -1054,7 +1191,62 @@
     {
       "auth": "bearer-token",
       "kind": "read-only",
+      "path": "dev-console domains list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console domains request"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp disable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console mcp enable"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console mcp get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console operations get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console operations remove"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
       "path": "dev-console osdk definition"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects add"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "dev-console projects get"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "dev-console projects remove"
     },
     {
       "auth": "bearer-token",
@@ -1145,6 +1337,11 @@
       "auth": "public-docs",
       "kind": "read-only",
       "path": "docs custom-widgets"
+    },
+    {
+      "auth": "none",
+      "kind": "local",
+      "path": "docs guidance"
     },
     {
       "auth": "public-docs",
@@ -1495,6 +1692,11 @@
     },
     {
       "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "language-models config"
+    },
+    {
+      "auth": "bearer-token",
       "kind": "mutation",
       "operator_approval": {
         "when_all_flags": [
@@ -1768,6 +1970,11 @@
       "auth": "bearer-token",
       "kind": "read-only",
       "path": "notifications list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "observability executions"
     },
     {
       "kind": "local",
@@ -2568,6 +2775,11 @@
     {
       "auth": "bearer-token",
       "kind": "mutation",
+      "path": "repository create"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
       "path": "repository create-python-transforms"
     },
     {
@@ -2619,6 +2831,11 @@
       "auth": "bearer-token",
       "kind": "mutation",
       "path": "repository pull-request comment"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "repository pull-request comment-update"
     },
     {
       "auth": "bearer-token",
@@ -2682,6 +2899,21 @@
       "auth": "bearer-token",
       "kind": "read-only",
       "path": "repository tag list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "repository templates list"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "repository upgrade"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "repository upgrade-status"
     },
     {
       "auth": "bearer-token",
@@ -2979,6 +3211,11 @@
     {
       "auth": "bearer-token",
       "kind": "read-only",
+      "path": "streams stream end-offsets"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
       "path": "streams stream get"
     },
     {
@@ -2990,6 +3227,16 @@
       "auth": "bearer-token",
       "kind": "mutation",
       "path": "streams stream publish-batch"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "mutation",
+      "path": "streams stream publish-binary"
+    },
+    {
+      "auth": "bearer-token",
+      "kind": "read-only",
+      "path": "streams stream records"
     },
     {
       "auth": "bearer-token",
@@ -3109,7 +3356,7 @@
       "path": "workshop module widgets"
     }
   ],
-  "min_orthanc": "0.7.13",
-  "orthanc_tag": "v0.7.13",
+  "min_orthanc": "0.7.22",
+  "orthanc_tag": "v0.7.22",
   "snapshot_version": 1
 }

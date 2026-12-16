@@ -442,6 +442,64 @@ are redacted; add your own domains with `FOUNDRY_OTEL_REDACT_DOMAINS=...`.
 `/trace` shows the collector's host, never a header. Export is fire-and-forget
 and never changes what a tool call does.
 
+Every turn's root trace carries `langfuse.environment`, `foundry.profile`,
+`foundry.tenant_class`, `foundry.training_eligible`, `foundry.approval_mode`
+and `foundry.harness_version`. The classification fails closed: a turn is
+`client-prod` / `client` / not training-eligible unless
+`FOUNDRY_TRACE_ENV=eval` (an eval run), or the active profile is named
+exactly in `FOUNDRY_TRACE_SANDBOX_PROFILES` (comma-separated, no wildcards)
+and `FOUNDRY_TRACE_ENV` is unset or `zap-sandbox`, which makes it
+`zap-sandbox`. `FOUNDRY_TRACE_ENV=client-prod` beats the allowlist, and any
+other value counts as `client-prod`. Only `zap-sandbox` and `eval` turns are
+training-eligible. Both keys can go in `otel.env`, but an environment value
+wins over the file's.
+
+Every exported root also carries the turn's preference signals, the labels a
+training run picks up instead of inferring them from prompt text:
+`foundry.signal.user_correction_followup` (the turn follows a main turn that
+ended without an answer), `foundry.signal.gate_denial_count` and
+`foundry.signal.gate_denial_recovered` (calls the gate refused, and whether one
+ran again the same way later in the turn), `foundry.signal.tool_error_recovered`
+and `foundry.signal.tool_error_recovery_count` (tool failures whose same
+command or tool then ran clean). The three signals that are true each add one
+short tag to the trace: `pref:user_correction`, `pref:gate_recovered` and
+`pref:tool_recovered`. They are computed from the turn's own tool spans and the
+ending of the previous main turn: no prompt text and no user content is read.
+A call that only read help (`mcp__foundry__orthanc_help`, or
+`orthanc <command> --help` in Bash, whose span carries `orthanc.mode: help`) is
+not a run of that command, so it never counts as working past a failure, and a
+generation span (a step or a guard verdict) is not a tool call either.
+
+`FOUNDRY_TRACE_FULL_IO=1` (or `true`, `on`) adds the input and output of every
+non-Foundry tool call (Read, Write, Edit, Bash, other MCP tools) to its span,
+and makes the mod's own (`foundry:`) subagents record each turn's prompt and
+final answer, continued turns included. It is off by default and fails closed:
+it applies only to turns that are training-eligible (`zap-sandbox` or
+`eval`) both when they start and when they are exported, and is forced off
+on `client-prod` and unclassified turns whatever the flag says. A subagent's
+remembered prompt is kept only for the profile it was given under, and is
+dropped on a profile switch. `FOUNDRY_OTEL_TOOL_IO=off` wins over it, and
+`otel.env` cannot turn tool I/O back on against the environment's `off`. Each payload is
+redacted first, as every exported value is, then cut to 32 KiB. The root
+carries `foundry.full_io` to say whether the turn got it. It can go in
+`otel.env`; an environment value wins over the file's.
+
+`FOUNDRY_TRACE_STEP_GENERATIONS=1` (or `true`, `on`; `FOUNDRY_TRACE_FULL_IO=1`
+turns it on too) replaces a main turn's usage-only `model` span with one
+Langfuse generation per model call (`model step N`), read from the lines
+the turn added to Claude Code's session transcript
+(`~/.claude/projects/<cwd>/<session id>.jsonl`). Each carries the model, its
+token usage, `gen_ai.input.messages` (what reached the model since the step
+before: the prompt or tool results), `gen_ai.output.messages` (text, tool
+calls, thinking) and `foundry.generation.thinking`; never a thinking
+signature or an image's bytes. Every message and thinking block is redacted
+in full first, then cut to 32 KiB. It is gated as full I/O is: only on turns
+training-eligible when they start and when they are exported, never on
+`client-prod`, and `FOUNDRY_OTEL_TOOL_IO=off` wins over it. The transcript is
+read from where the turn started, never before, so no earlier turn's lines
+reach it. A missing, unreadable or malformed transcript, or a subagent turn,
+keeps the usage-only `model` span.
+
 ## Develop
 
 ```
